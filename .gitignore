@@ -1,0 +1,30 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Data caches & serialized artifacts
+data/cache/
+*.arff
+*.parquet
+*.pkl
+*.joblib
+*.pt
+*.pth
+
+# Generated experimental artifacts & manifests (Amendment A1: outside tracked source tree)
+results/
+
+# Secrets, tokens & OS files
+.env
+.env.*
+*.key
+*.pem
+kaggle.json
+.DS_Store
+Thumbs.db

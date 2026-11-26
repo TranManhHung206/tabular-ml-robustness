@@ -1,0 +1,180 @@
+frozen: false
+protocol_version: "1.0"
+seed_scheme_version: "v1"
+
+datasets:
+  pol:
+    openml_id: 44122
+    expected_binary: true
+    expected_numeric: true
+    duplicate_policy: "deduplicate_exact_before_split"
+    missing_policy: "none"
+    constant_policy: "none"
+  MiniBooNE:
+    openml_id: 44128
+    expected_binary: true
+    expected_numeric: true
+    duplicate_policy: "pending_preflight"
+    missing_policy: "pending_preflight"
+    constant_policy: "pending_preflight"
+  jannis:
+    openml_id: 45021
+    expected_binary: true
+    expected_numeric: true
+    duplicate_policy: "pending_preflight"
+    missing_policy: "pending_preflight"
+    constant_policy: "pending_preflight"
+
+fallbacks:
+  eye_movements:
+    openml_id: 44130
+    expected_binary: true
+    expected_numeric: true
+  house_16H:
+    openml_id: 44123
+    expected_binary: true
+    expected_numeric: true
+
+split:
+  train_frac: 0.70
+  val_frac: 0.15
+  test_frac: 0.15
+  train_cap: 10000
+  split_seed: 42
+  subsample_seed: 43
+  missing_policy: "pending_preflight"
+  constant_policy: "pending_preflight"
+  duplicate_policy: "pending_preflight"
+
+preprocessing:
+  method: "quantile_normal"
+  output_distribution: "normal"
+  max_n_quantiles: 1000
+  subsample: 100000
+  random_state: 44
+
+noise:
+  distribution: "standard_normal"
+  levels:
+    N0: 0.0
+    N25: 0.25
+    N50: 0.50
+    N100: 1.0
+
+selection:
+  e1_keep_ratio: 0.70
+  e2_keep_original_count: true
+  rf_pilot:
+    n_estimators: 300
+    criterion: "gini"
+    max_features: "sqrt"
+    min_samples_leaf: 1
+    n_jobs: 4
+
+seeds:
+  repeat_seeds: [42, 21, 84]
+  tuning_seed: 42
+  model_seed_scope: "dataset_repeat_family"
+
+models:
+  canonical_ids:
+    - "xgboost"
+    - "mlp"
+    - "rf_filter"
+    - "random_selection"
+  tuning_tie_break:
+    - "val_accuracy_desc"
+    - "val_macro_f1_desc"
+    - "val_loss_asc"
+    - "candidate_index_asc"
+  mlp_training:
+    threshold: 0.5
+    max_epochs: 100
+    patience: 15
+    batch_size: 256
+    weight_decay: 0.0
+  xgboost_candidates:
+    - candidate_id: "xgb_c1"
+      n_estimators: 200
+      max_depth: 4
+      learning_rate: 0.1
+      tree_method: "hist"
+      eval_metric: "logloss"
+      n_jobs: 4
+    - candidate_id: "xgb_c2"
+      n_estimators: 300
+      max_depth: 6
+      learning_rate: 0.1
+      tree_method: "hist"
+      eval_metric: "logloss"
+      n_jobs: 4
+    - candidate_id: "xgb_c3"
+      n_estimators: 300
+      max_depth: 6
+      learning_rate: 0.05
+      tree_method: "hist"
+      eval_metric: "logloss"
+      n_jobs: 4
+    - candidate_id: "xgb_c4"
+      n_estimators: 500
+      max_depth: 4
+      learning_rate: 0.05
+      tree_method: "hist"
+      eval_metric: "logloss"
+      n_jobs: 4
+    - candidate_id: "xgb_c5"
+      n_estimators: 300
+      max_depth: 8
+      learning_rate: 0.05
+      subsample: 0.8
+      colsample_bytree: 0.8
+      tree_method: "hist"
+      eval_metric: "logloss"
+      n_jobs: 4
+  mlp_candidates:
+    - candidate_id: "mlp_c1"
+      hidden_dims: [128]
+      lr: 0.001
+      dropout: 0.0
+    - candidate_id: "mlp_c2"
+      hidden_dims: [256, 128]
+      lr: 0.001
+      dropout: 0.0
+    - candidate_id: "mlp_c3"
+      hidden_dims: [256, 128]
+      lr: 0.001
+      dropout: 0.1
+    - candidate_id: "mlp_c4"
+      hidden_dims: [256, 128]
+      lr: 0.0003
+      dropout: 0.1
+    - candidate_id: "mlp_c5"
+      hidden_dims: [128, 64]
+      lr: 0.001
+      dropout: 0.1
+  selected: {}
+  pilot_defaults:
+    xgboost_candidate_id: "xgb_c2"
+    mlp_candidate_id: "mlp_c3"
+
+evaluation:
+  primary_metric: "accuracy"
+  secondary_metric: "macro_f1"
+  optional_metric: "roc_auc"
+  labels: [0, 1]
+  macro_f1_zero_division: 0.0
+
+paths:
+  data_cache: "data/cache"
+  manifests_dir: "results/manifests"
+  pilot_dir: "results/pilot"
+  tuning_dir: "results/tuning"
+  raw_dir: "results/raw"
+  selected_features_dir: "results/selected_features"
+  summary_dir: "results/summary"
+  figures_dir: "results/figures"
+
+execution:
+  default_device: "cpu"
+  cpu_threads: 4
+  approved_environments: []
