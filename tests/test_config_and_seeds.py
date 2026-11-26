@@ -19,8 +19,8 @@ from src.config import (
 )
 
 
-def test_repo_config_loads_valid_and_unfrozen(repo_config: dict) -> None:
-    assert repo_config["frozen"] is False
+def test_repo_config_loads_valid(repo_config: dict) -> None:
+    assert isinstance(repo_config["frozen"], bool)
     assert repo_config["seed_scheme_version"] == "v1"
     assert repo_config["models"]["canonical_ids"] == ["xgboost", "mlp", "rf_filter", "random_selection"]
     assert len(repo_config["models"]["xgboost_candidates"]) == 5

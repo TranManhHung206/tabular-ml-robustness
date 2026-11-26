@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 import src.runner as runner_mod
 from src.config import (
@@ -196,11 +197,17 @@ def test_v52_v55_a1_a4_freeze_manifest_fail_closed_and_clean_tree(tmp_path: Path
     with pytest.raises(ValueError, match="dirty"):
         validate_freeze_manifest(manifest_path, cfg, ["pol"], [42], env_meta, repo_root=tmp_path)
 
-    # CLI --generate-freeze-manifest must fail closed when repo config is unfrozen (frozen=False).
+    # CLI --generate-freeze-manifest must fail closed when config has frozen=False.
+    unfrozen_cfg = copy.deepcopy(repo_config)
+    unfrozen_cfg["frozen"] = False
+    unfrozen_cfg_path = tmp_path / "unfrozen_experiment.yaml"
+    unfrozen_cfg_path.write_text(yaml.safe_dump(unfrozen_cfg, sort_keys=False), encoding="utf-8")
     gen_proc = subprocess.run(
         [
             __import__("sys").executable,
             "run_experiment.py",
+            "--config",
+            str(unfrozen_cfg_path),
             "--generate-freeze-manifest",
             "--approved-by",
             "Technical Lead",

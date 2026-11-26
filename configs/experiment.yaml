@@ -1,4 +1,4 @@
-frozen: false
+frozen: true
 protocol_version: "1.0"
 seed_scheme_version: "v1"
 
@@ -153,7 +153,7 @@ models:
       hidden_dims: [128, 64]
       lr: 0.001
       dropout: 0.1
-  # Pre-freeze recommended configurations from clean validation-only tuning (NOT frozen until frozen: true + DECISIONS.md FREEZE)
+  # Frozen approved configurations from clean validation-only tuning (DECISIONS.md#FREEZE)
   selected:
     pol:
       xgboost:
@@ -225,4 +225,4 @@ paths:
 execution:
   default_device: "cpu"
   cpu_threads: 4
-  approved_environments: []
+  approved_environments: ["env_f058bef6e78e"]
