@@ -14,9 +14,10 @@ datasets:
     openml_id: 44128
     expected_binary: true
     expected_numeric: true
-    duplicate_policy: "pending_preflight"
-    missing_policy: "pending_preflight"
-    constant_policy: "pending_preflight"
+    duplicate_policy: "drop_all_sentinel_rows_before_split"
+    sentinel_value: -999.0
+    missing_policy: "none"
+    constant_policy: "none"
   jannis:
     openml_id: 45021
     expected_binary: true
@@ -152,7 +153,54 @@ models:
       hidden_dims: [128, 64]
       lr: 0.001
       dropout: 0.1
-  selected: {}
+  # Pre-freeze recommended configurations from clean validation-only tuning (NOT frozen until frozen: true + DECISIONS.md FREEZE)
+  selected:
+    pol:
+      xgboost:
+        candidate_id: "xgb_c3"
+        n_estimators: 300
+        max_depth: 6
+        learning_rate: 0.05
+        tree_method: "hist"
+        eval_metric: "logloss"
+        n_jobs: 4
+      mlp:
+        candidate_id: "mlp_c5"
+        hidden_dims: [128, 64]
+        lr: 0.001
+        dropout: 0.1
+    MiniBooNE:
+      xgboost:
+        candidate_id: "xgb_c5"
+        n_estimators: 300
+        max_depth: 8
+        learning_rate: 0.05
+        subsample: 0.8
+        colsample_bytree: 0.8
+        tree_method: "hist"
+        eval_metric: "logloss"
+        n_jobs: 4
+      mlp:
+        candidate_id: "mlp_c5"
+        hidden_dims: [128, 64]
+        lr: 0.001
+        dropout: 0.1
+    jannis:
+      xgboost:
+        candidate_id: "xgb_c5"
+        n_estimators: 300
+        max_depth: 8
+        learning_rate: 0.05
+        subsample: 0.8
+        colsample_bytree: 0.8
+        tree_method: "hist"
+        eval_metric: "logloss"
+        n_jobs: 4
+      mlp:
+        candidate_id: "mlp_c3"
+        hidden_dims: [256, 128]
+        lr: 0.001
+        dropout: 0.1
   pilot_defaults:
     xgboost_candidate_id: "xgb_c2"
     mlp_candidate_id: "mlp_c3"

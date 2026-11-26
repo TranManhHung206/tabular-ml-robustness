@@ -398,10 +398,11 @@ def apply_duplicate_policy(
     X_df: pd.DataFrame,
     y_series: pd.Series,
     duplicate_policy: str,
+    sentinel_value: float = -999.0,
 ) -> tuple[pd.DataFrame, pd.Series, dict[str, Any]]:
-    """Apply approved duplicate policy deterministically without altering raw data or cache (D6).
+    """Apply approved data-integrity policy deterministically without altering raw data or cache (D6).
 
-    Never removes columns, missing values, or conflicting-label samples automatically.
+    Never removes columns, missing values, or partial-sentinel rows automatically.
     """
     n_raw = int(len(X_df))
     if duplicate_policy in ("pending_preflight", "keep_all"):
@@ -430,6 +431,28 @@ def apply_duplicate_policy(
             "n_rows_dropped": 0,
             "kept_original_row_ids": list(range(n_raw)),
             "dropped_original_row_ids": [],
+        }
+
+    if duplicate_policy == "drop_all_sentinel_rows_before_split":
+        # Strictly label-independent: mask depends ONLY on original feature values X_df.
+        arr = X_df.to_numpy(dtype=np.float64, copy=False)
+        sval = float(sentinel_value)
+        all_sentinel_mask = (arr == sval).all(axis=1)
+        partial_sentinel_mask = (arr == sval).any(axis=1) & (~all_sentinel_mask)
+        kept_ids = np.flatnonzero(~all_sentinel_mask).astype(np.int64).tolist()
+        dropped_ids = np.flatnonzero(all_sentinel_mask).astype(np.int64).tolist()
+        X_proc = X_df.iloc[kept_ids].reset_index(drop=True)
+        y_proc = y_series.iloc[kept_ids].reset_index(drop=True)
+        return X_proc, y_proc, {
+            "duplicate_policy": duplicate_policy,
+            "sentinel_value": sval,
+            "n_rows_raw": n_raw,
+            "n_rows_processed": len(kept_ids),
+            "n_rows_dropped": len(dropped_ids),
+            "n_all_sentinel_rows": len(dropped_ids),
+            "n_partial_sentinel_rows": int(partial_sentinel_mask.sum()),
+            "kept_original_row_ids": kept_ids,
+            "dropped_original_row_ids": dropped_ids,
         }
 
     if duplicate_policy != "deduplicate_exact_before_split":
@@ -484,7 +507,11 @@ def inspect_dataset(
     raw_dup_report = analyze_duplicates(X_df, y_series, split_manifest=None)
 
     duplicate_policy = get_dataset_policy(dataset_name, cfg, "duplicate_policy")
-    X_proc, y_proc, dedup_info = apply_duplicate_policy(X_df, y_series, duplicate_policy)
+    ds_map = {**cfg.get("datasets", {}), **cfg.get("fallbacks", {})}
+    sentinel_val = float(ds_map.get(dataset_name, {}).get("sentinel_value", -999.0))
+    X_proc, y_proc, dedup_info = apply_duplicate_policy(
+        X_df, y_series, duplicate_policy, sentinel_value=sentinel_val
+    )
     processed_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_proc, y_proc)
 
     feature_names = [str(c) for c in X_proc.columns]
@@ -582,6 +609,10 @@ def inspect_dataset(
         "n_rows_dropped": dedup_info["n_rows_dropped"],
         "dropped_original_row_ids": dedup_info["dropped_original_row_ids"],
     }
+    if "sentinel_value" in dedup_info:
+        dedup_summary["sentinel_value"] = dedup_info["sentinel_value"]
+        dedup_summary["n_all_sentinel_rows"] = dedup_info["n_all_sentinel_rows"]
+        dedup_summary["n_partial_sentinel_rows"] = dedup_info["n_partial_sentinel_rows"]
 
     report = {
         "dataset": dataset_name,
@@ -741,7 +772,10 @@ def load_training_bundle_for_dataset(
 
     X_df, y_series, openml_meta = fetch_openml_dataset(openml_id=openml_id, cache_dir=cache_dir)
     raw_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_df, y_series)
-    X_proc, y_proc, dedup_info = apply_duplicate_policy(X_df, y_series, duplicate_policy)
+    sentinel_val = float(ds_map[dataset_name].get("sentinel_value", -999.0))
+    X_proc, y_proc, dedup_info = apply_duplicate_policy(
+        X_df, y_series, duplicate_policy, sentinel_value=sentinel_val
+    )
     processed_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_proc, y_proc)
 
     if split_path.exists():

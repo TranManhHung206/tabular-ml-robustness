@@ -196,6 +196,26 @@ def test_v52_v55_a1_a4_freeze_manifest_fail_closed_and_clean_tree(tmp_path: Path
     with pytest.raises(ValueError, match="dirty"):
         validate_freeze_manifest(manifest_path, cfg, ["pol"], [42], env_meta, repo_root=tmp_path)
 
+    # CLI --generate-freeze-manifest must fail closed when repo config is unfrozen (frozen=False).
+    gen_proc = subprocess.run(
+        [
+            __import__("sys").executable,
+            "run_experiment.py",
+            "--generate-freeze-manifest",
+            "--approved-by",
+            "Technical Lead",
+            "--decisions-ref",
+            "DECISIONS.md#FREEZE",
+            "--out",
+            str(tmp_path / "should_not_exist.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen_proc.returncode == 2
+    assert not (tmp_path / "should_not_exist.json").exists()
+
 
 def test_v53_v54_atomic_resume_retry_and_no_overwrite(tmp_path: Path) -> None:
     raw_dir = tmp_path / "raw"

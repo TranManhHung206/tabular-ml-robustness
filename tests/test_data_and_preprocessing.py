@@ -240,3 +240,61 @@ def test_d6_deduplicate_exact_before_split_and_guardrails(repo_config) -> None:
     with pytest.raises(ValueError, match="conflicting labels"):
         apply_duplicate_policy(df_conflict, y_conflict, "deduplicate_exact_before_split")
 
+
+def test_d6_drop_all_sentinel_rows_label_independent_and_preserves_partial(repo_config) -> None:
+    rng = np.random.default_rng(2026)
+    X_normal = rng.normal(size=(35, 4))
+    y_normal = np.array([0] * 18 + [1] * 17, dtype=np.int64)
+
+    # 3 all-sentinel rows (-999.0 in ALL columns) with mixed labels + 2 partial-sentinel rows
+    X_all_sent = np.full((3, 4), -999.0, dtype=np.float64)
+    y_all_sent = np.array([0, 1, 0], dtype=np.int64)
+    X_part_sent = rng.normal(size=(2, 4))
+    X_part_sent[:, 0] = -999.0
+    y_part_sent = np.array([1, 0], dtype=np.int64)
+
+    X_raw = np.vstack([X_normal, X_all_sent, X_part_sent])
+    y_raw = np.concatenate([y_normal, y_all_sent, y_part_sent])
+    df_raw = pd.DataFrame(X_raw, columns=["c0", "c1", "c2", "c3"])
+    y_s = pd.Series(y_raw, name="signal")
+    y_flipped = pd.Series(1 - y_raw, name="signal")
+
+    X_p1, y_p1, info_1 = apply_duplicate_policy(
+        df_raw, y_s, "drop_all_sentinel_rows_before_split", sentinel_value=-999.0
+    )
+    X_p2, y_p2, info_2 = apply_duplicate_policy(
+        df_raw, y_flipped, "drop_all_sentinel_rows_before_split", sentinel_value=-999.0
+    )
+
+    # Strictly label-independent: flipping all labels must drop/keep identical row IDs.
+    assert info_1["dropped_original_row_ids"] == [35, 36, 37]
+    assert info_1["dropped_original_row_ids"] == info_2["dropped_original_row_ids"]
+    assert info_1["kept_original_row_ids"] == info_2["kept_original_row_ids"]
+    assert info_1["n_all_sentinel_rows"] == 3
+    assert info_1["n_partial_sentinel_rows"] == 2
+    assert len(X_p1) == 37  # 35 normal + 2 partial-sentinel rows preserved!
+    pd.testing.assert_frame_equal(X_p1, X_p2)
+
+    cfg_sent = copy.deepcopy(repo_config)
+    cfg_sent["datasets"]["synth_sent"] = {
+        "openml_id": 0,
+        "duplicate_policy": "drop_all_sentinel_rows_before_split",
+        "sentinel_value": -999.0,
+        "missing_policy": "none",
+        "constant_policy": "none",
+    }
+    rep1, split1 = inspect_dataset("synth_sent", df_raw, y_s, {"openml_id": 0}, cfg_sent)
+    rep2, split2 = inspect_dataset("synth_sent", df_raw, y_s, {"openml_id": 0}, cfg_sent)
+    assert split1 is not None and split2 is not None
+    assert split1["split_id"] == split2["split_id"]
+    assert rep1["raw_snapshot_sha256"] != rep1["processed_snapshot_sha256"]
+    assert rep1["deduplication"]["n_all_sentinel_rows"] == 3
+    assert rep1["deduplication"]["n_partial_sentinel_rows"] == 2
+    assert rep1["integrity_flags"] == []
+
+    bundle = build_training_bundle("synth_sent", 0, X_p1, y_p1, split1, cfg_sent)
+    assert set(bundle.row_ids_train.tolist()).isdisjoint({35, 36, 37})
+    tx_bundle, fitted = preprocess_training_bundle(bundle, cfg_sent)
+    assert fitted.n_train_fitted == len(bundle.X_train)
+    assert np.isfinite(tx_bundle.X_train).all()
+

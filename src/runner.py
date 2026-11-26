@@ -721,8 +721,11 @@ def _load_final_dataset_context(dataset_name: str, cfg: dict[str, Any]) -> dict[
     split_path = manifests_dir / f"split_{dataset_name}.json"
 
     dup_policy = get_dataset_policy(dataset_name, cfg, "duplicate_policy")
+    sentinel_val = float(ds_map[dataset_name].get("sentinel_value", -999.0))
     X_df, y_series, openml_meta = fetch_openml_dataset(openml_id=openml_id, cache_dir=cache_dir)
-    X_proc, y_proc, dedup_info = apply_duplicate_policy(X_df, y_series, dup_policy)
+    X_proc, y_proc, dedup_info = apply_duplicate_policy(
+        X_df, y_series, dup_policy, sentinel_value=sentinel_val
+    )
     with split_path.open("r", encoding="utf-8") as f:
         split_manifest = json.load(f)
 
