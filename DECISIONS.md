@@ -28,6 +28,7 @@
 | **D11** | 2026-11-26 | XGBoost candidate grid | 5 candidates `hist` / `logloss` / `n_jobs=4` được chấp thuận cho **validation-only tuning**. **Chưa freeze selected hyperparameters.** | `APPROVED (tuning grid only)` | Technical Lead (review 2026-11-26) | Chốt cấu hình thắng sau M5 tuning |
 | **D12** | 2026-11-26 | Tuning seed & tie-break | `tuning_seed=42`; tie-break: `val_accuracy` ↓ → `val_macro_f1` ↓ → `val_loss` ↑ → `candidate_index` ↑, áp dụng kèm identity riêng theo **A2**. | `APPROVED` | Technical Lead (review 2026-11-26) | Config M0, enforcement M5 |
 | **D13** | 2026-11-26 | Metric policy | `labels=[0, 1]`, `Accuracy` primary, `Macro-F1` (`zero_division=0.0`) secondary, `ROC-AUC` optional từ `predict_proba[:, 1]`. **Điều kiện:** xác nhận binary target schema trong preflight. | `APPROVED (conditional on preflight)` | Technical Lead (review 2026-11-26) | Kiểm tra preflight từng dataset |
+| **D14** | 2026-11-26 | Compute environment & Tier target | Phê duyệt **Local CPU** (Python `3.12.9`, CPU PyTorch trong `.venv`, `cpu_threads=4`, RF `300 trees, n_jobs=4`) và **Tier 3** mục tiêu (`pol`, `MiniBooNE`, `jannis`; seeds `[42, 21, 84]`; 144 unique fits + 36 RF fits + 36 aliases = 180 logical rows). Tier 2 là fallback nếu có blocker và được duyệt. **Không bao gồm final execution authorization.** | `APPROVED (scope & env only)` | Technical Lead (M0–M4 review 2026-11-26) | Không cài CUDA PyTorch, không chuyển GPU/Kaggle |
 
 ---
 
@@ -36,5 +37,4 @@
 | ID | Hạng mục | Trạng thái | Điều kiện để chốt |
 |---|---|---|---|
 | **D6 (MiniBooNE, jannis)** | Duplicate / missing / constant feature policy cho `MiniBooNE` và `jannis` | `PENDING` | Chờ kết quả preflight thật tại M5 |
-| **D14** | Compute environment & Tier target (Tier 2 vs Tier 3; Local CPU/GPU vs Kaggle) | `PENDING` | Chờ kết quả CPU pilot và runtime benchmark tại M4 |
 | **FREEZE** | Final experimental configuration freeze (`configs/experiment.yaml` + `freeze_manifest.json`) & Final execution authorization | `PENDING` | Chờ hoàn thành M0–M6, toàn bộ preflights, clean tuning và ký duyệt riêng của Technical Lead |

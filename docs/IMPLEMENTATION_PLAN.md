@@ -517,7 +517,7 @@ Trạng thái cập nhật theo review ngày **26/11/2026** (ghi chi tiết tạ
 | **D11** | XGBoost Candidate Grid (`P4`, `P8`) | **APPROVED (tuning grid only)** | `eval_metric="logloss"`, `tree_method="hist"`, `n_jobs=4`; 5 candidates với `candidate_id` (`xgb_c1`..`xgb_c5`) cho validation-only tuning; chưa freeze cấu hình thắng | Ảnh hưởng M1 benchmark và tuning time |
 | **D12** | Tuning Seed & Tie-Break (`P6`, `P8`, **A2**) | **APPROVED (với A2)** | `tuning_seed=42`; tie-break: `val_accuracy` ↓ → `val_macro_f1` ↓ → `val_loss` ↑ → `candidate_index` ↑; identity tách riêng theo `candidate_id` + `effective_model_config_hash` | Xác định hyperparameter bị khóa khi có tie |
 | **D13** | Metric Edge Cases (`P7`, `P8`) | **APPROVED (conditional on binary schema)** | `labels=[0, 1]`, `Macro-F1 zero_division=0.0`, `ROC-AUC` từ `predict_proba[:, 1]`; xác nhận binary schema qua preflight | Đảm bảo nhất quán khi lớp mất cân bằng |
-| **D14** | Compute Environment & Tier Target (`P5`, `P8`, **A4**) | **PENDING** | Chờ CPU pilot và runtime benchmark M4; phân biệt frozen protocol với `approved_environments` | Quyết định lịch trình Ngày 3–4 |
+| **D14** | Compute Environment & Tier Target (`P5`, `P8`, **A4**) | **APPROVED (26/11/2026)** | Local CPU (Python `3.12.9`, CPU PyTorch, `cpu_threads=4`, RF `300 trees, n_jobs=4`) và **Tier 3** mục tiêu (`pol`, `MiniBooNE`, `jannis`; seeds `[42, 21, 84]`). Chưa gồm final authorization | Quyết định phạm vi chạy M5–M6; không cài CUDA |
 
 ---
 

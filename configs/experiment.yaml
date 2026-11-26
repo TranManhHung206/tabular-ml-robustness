@@ -21,9 +21,9 @@ datasets:
     openml_id: 45021
     expected_binary: true
     expected_numeric: true
-    duplicate_policy: "pending_preflight"
-    missing_policy: "pending_preflight"
-    constant_policy: "pending_preflight"
+    duplicate_policy: "none"
+    missing_policy: "none"
+    constant_policy: "none"
 
 fallbacks:
   eye_movements:

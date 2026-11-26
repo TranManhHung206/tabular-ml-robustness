@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+import math
+from typing import Any, Sequence
 
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
@@ -73,3 +74,36 @@ def compute_selection_diagnostics(
         "expected_random_retention": expected_random_retention,
         "expected_random_rejection": expected_random_rejection,
     }
+
+
+def compute_robustness_drops(acc_n0: float, acc_nx: float) -> tuple[float, float | None]:
+    """Compute Absolute drop (pp) and Relative degradation (%) for E2, preserving negative drops."""
+    a0 = float(acc_n0)
+    ax = float(acc_nx)
+    abs_drop_pp = 100.0 * (a0 - ax)
+    if a0 == 0.0:
+        return abs_drop_pp, None
+    rel_drop_pct = 100.0 * (a0 - ax) / a0
+    return abs_drop_pp, rel_drop_pct
+
+
+def compute_paired_deltas(
+    acc_rf: float,
+    acc_mlp: float,
+    acc_random: float,
+) -> tuple[float, float]:
+    """Compute paired Delta_RF (pp) and Delta_Ranking (pp) for a single matched cell."""
+    delta_rf = 100.0 * (float(acc_rf) - float(acc_mlp))
+    delta_ranking = 100.0 * (float(acc_rf) - float(acc_random))
+    return delta_rf, delta_ranking
+
+
+def aggregate_mean_sd(values: Sequence[float | None]) -> dict[str, Any]:
+    """Compute mean and sample SD (ddof=1); returns sd=None (NA) when n <= 1."""
+    valid = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    n = len(valid)
+    if n == 0:
+        return {"mean": None, "sd": None, "n": 0}
+    mean_val = float(np.mean(valid))
+    sd_val: float | None = float(np.std(valid, ddof=1)) if n >= 2 else None
+    return {"mean": mean_val, "sd": sd_val, "n": n}

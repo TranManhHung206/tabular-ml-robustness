@@ -69,12 +69,22 @@ def fetch_openml_dataset(
 ) -> tuple[pd.DataFrame, pd.Series, dict[str, Any]]:
     """Fetch a dataset by OpenML ID using sklearn.datasets.fetch_openml (D2)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    bunch = fetch_openml(
-        data_id=int(openml_id),
-        as_frame=True,
-        parser="auto",
-        data_home=str(cache_dir),
-    )
+    # Use liac-arff first to avoid pandas 3 + sklearn ARFF parser TypeError on bool/int categories
+    # (which also triggers cache deletion/redownload in sklearn); falls back to auto if needed.
+    try:
+        bunch = fetch_openml(
+            data_id=int(openml_id),
+            as_frame=True,
+            parser="liac-arff",
+            data_home=str(cache_dir),
+        )
+    except Exception:
+        bunch = fetch_openml(
+            data_id=int(openml_id),
+            as_frame=True,
+            parser="auto",
+            data_home=str(cache_dir),
+        )
     X_df = bunch.data
     if not isinstance(X_df, pd.DataFrame):
         X_df = pd.DataFrame(X_df)
@@ -395,6 +405,24 @@ def apply_duplicate_policy(
     """
     n_raw = int(len(X_df))
     if duplicate_policy in ("pending_preflight", "keep_all"):
+        return X_df.copy(), y_series.copy(), {
+            "duplicate_policy": duplicate_policy,
+            "n_rows_raw": n_raw,
+            "n_rows_processed": n_raw,
+            "n_rows_dropped": 0,
+            "kept_original_row_ids": list(range(n_raw)),
+            "dropped_original_row_ids": [],
+        }
+
+    if duplicate_policy == "none":
+        raw_dups = analyze_duplicates(X_df, y_series, split_manifest=None)
+        if (
+            raw_dups["feature_duplicates"]["n_extra_rows"] > 0
+            or raw_dups["conflicting_label_duplicates"]["n_groups"] > 0
+        ):
+            raise ValueError(
+                "Dataset has duplicates while duplicate_policy='none'; resolve D6 before modeling."
+            )
         return X_df.copy(), y_series.copy(), {
             "duplicate_policy": duplicate_policy,
             "n_rows_raw": n_raw,

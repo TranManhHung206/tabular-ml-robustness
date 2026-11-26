@@ -185,6 +185,97 @@ def compute_config_sha256(cfg: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def compute_canonical_hash(payload: dict[str, Any], length: int = 12) -> str:
+    """Compute deterministic truncated SHA-256 hex digest over canonical JSON."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:length]
+
+
+def compute_effective_model_config_hash(
+    model_id: str,
+    model_cfg: dict[str, Any],
+    mlp_train_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Hash effective model hyperparameters (excluding transient label fields)."""
+    effective_params = {k: v for k, v in model_cfg.items() if k != "candidate_id"}
+    payload: dict[str, Any] = {
+        "model_id": model_id,
+        "params": effective_params,
+    }
+    if mlp_train_cfg is not None:
+        payload["mlp_training"] = dict(mlp_train_cfg)
+    return compute_canonical_hash(payload, length=12)
+
+
+def compute_scientific_cell_key(
+    experiment: str,
+    dataset: str,
+    dataset_snapshot_id: str,
+    condition: str,
+    model: str,
+    repeat_seed: int,
+    split_id: str,
+    config_id: str,
+) -> str:
+    """Compute Level-1 scientific cell identity key (independent of environment/phase)."""
+    payload = {
+        "experiment": experiment,
+        "dataset": dataset,
+        "dataset_snapshot_id": dataset_snapshot_id,
+        "condition": condition,
+        "model": model,
+        "repeat_seed": int(repeat_seed),
+        "split_id": split_id,
+        "config_id": config_id,
+    }
+    return f"cell_{compute_canonical_hash(payload, length=12)}"
+
+
+def compute_tuning_identity_key(
+    dataset: str,
+    dataset_snapshot_id: str,
+    split_id: str,
+    model: str,
+    candidate_id: str,
+    effective_model_config_hash: str,
+    tuning_seed: int,
+    config_id: str,
+) -> str:
+    """Compute collision-free tuning candidate identity key (Amendment A2)."""
+    payload = {
+        "phase": "tuning",
+        "dataset": dataset,
+        "dataset_snapshot_id": dataset_snapshot_id,
+        "split_id": split_id,
+        "model": model,
+        "candidate_id": candidate_id,
+        "effective_model_config_hash": effective_model_config_hash,
+        "tuning_seed": int(tuning_seed),
+        "config_id": config_id,
+    }
+    return f"tune_{compute_canonical_hash(payload, length=12)}"
+
+
+def compute_execution_key(
+    identity_key: str,
+    phase: str,
+    git_commit: str,
+    environment_id: str,
+    device: str,
+    cpu_threads: int,
+) -> str:
+    """Compute Level-2 execution identity key including phase, commit, environment, and threads."""
+    payload = {
+        "identity_key": identity_key,
+        "phase": phase,
+        "git_commit": git_commit,
+        "environment_id": environment_id,
+        "device": device,
+        "cpu_threads": int(cpu_threads),
+    }
+    return f"exec_{compute_canonical_hash(payload, length=12)}"
+
+
 def _get_total_ram_gb() -> float | None:
     """Best-effort physical RAM query without requiring extra third-party dependencies."""
     if sys.platform == "win32":
@@ -286,3 +377,134 @@ def collect_environment_metadata(
         **env_core,
         **git_state,
     }
+
+
+def generate_freeze_manifest(
+    cfg: dict[str, Any],
+    approved_tier: str,
+    approved_datasets: list[str],
+    approved_seeds: list[int],
+    approved_environments: list[str],
+    decisions_approval_ref: str,
+    approved_by_human: str,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Build post-commit freeze manifest referencing clean committed Git HEAD (A1, A4)."""
+    if not cfg.get("frozen", False):
+        raise ValueError("Cannot generate freeze manifest when cfg['frozen'] is False.")
+    if not approved_by_human.strip() or approved_by_human.strip().upper() in ("PENDING", "TODO", "AUTO"):
+        raise ValueError("approved_by_human must name the Technical Lead authorizing the freeze.")
+    if not decisions_approval_ref.strip() or decisions_approval_ref.strip().upper() == "PENDING":
+        raise ValueError("decisions_approval_ref must point to an approved entry in DECISIONS.md.")
+    if not approved_environments:
+        raise ValueError("approved_environments must contain at least one environment_id (A4).")
+
+    git_state = _get_git_state(repo_root=repo_root)
+    if git_state["git_commit"] in ("unborn", "unavailable"):
+        raise ValueError(f"Cannot freeze without a committed Git HEAD (got {git_state['git_commit']!r}).")
+    if git_state["git_dirty"]:
+        raise ValueError(
+            "Tracked Git tree is dirty. Commit code, DECISIONS.md, and frozen config BEFORE creating freeze manifest (A1)."
+        )
+
+    manifests_dir = Path(cfg["paths"]["manifests_dir"])
+    if repo_root is not None and not manifests_dir.is_absolute():
+        manifests_dir = Path(repo_root) / manifests_dir
+
+    dataset_snapshots: dict[str, str] = {}
+    split_ids: dict[str, str] = {}
+    selected_models = cfg["models"].get("selected", {})
+    for ds in approved_datasets:
+        if ds not in selected_models or "xgboost" not in selected_models[ds] or "mlp" not in selected_models[ds]:
+            raise ValueError(f"Frozen config missing selected xgboost/mlp hyperparameters for dataset {ds!r}.")
+        split_path = manifests_dir / f"split_{ds}.json"
+        if not split_path.exists():
+            raise FileNotFoundError(f"Missing split manifest for {ds!r}: {split_path}")
+        with split_path.open("r", encoding="utf-8") as f:
+            sp = json.load(f)
+        dataset_snapshots[ds] = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
+        split_ids[ds] = str(sp["split_id"])
+
+    config_sha256 = compute_config_sha256(cfg)
+    return {
+        "manifest_version": "1.0",
+        "config_id": f"cfg_{config_sha256[:12]}",
+        "config_sha256": config_sha256,
+        "approved_tier": approved_tier,
+        "approved_datasets": list(approved_datasets),
+        "approved_seeds": [int(s) for s in approved_seeds],
+        "approved_environments": list(approved_environments),
+        "dataset_snapshots": dataset_snapshots,
+        "split_ids": split_ids,
+        "git_commit": git_state["git_commit"],
+        "decisions_approval_ref": decisions_approval_ref,
+        "approved_by_human": approved_by_human,
+    }
+
+
+def validate_freeze_manifest(
+    manifest_path: Path,
+    cfg: dict[str, Any],
+    requested_datasets: list[str],
+    requested_seeds: list[int],
+    env_meta: dict[str, Any],
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed validation of freeze manifest, clean source tree, config, splits, and environment (A1, A4)."""
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Freeze manifest not found: {manifest_path}")
+    with manifest_path.open("r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    if not cfg.get("frozen", False):
+        raise ValueError("Configuration has frozen=False; final evaluation is blocked.")
+
+    expected_sha = compute_config_sha256(cfg)
+    if manifest.get("config_sha256") != expected_sha:
+        raise ValueError("Freeze manifest config_sha256 does not match current config.")
+
+    approver = str(manifest.get("approved_by_human", "")).strip()
+    ref = str(manifest.get("decisions_approval_ref", "")).strip()
+    if not approver or approver.upper() in ("PENDING", "TODO", "AUTO") or not ref or ref.upper() == "PENDING":
+        raise ValueError("Freeze manifest lacks valid human approval metadata.")
+
+    git_state = _get_git_state(repo_root=repo_root)
+    if git_state["git_dirty"]:
+        raise ValueError("Tracked working tree is dirty; final evaluation refuses dirty source tree (A1).")
+    if manifest.get("git_commit") != git_state["git_commit"]:
+        raise ValueError(
+            f"Git commit mismatch: manifest={manifest.get('git_commit')}, HEAD={git_state['git_commit']}."
+        )
+
+    approved_envs = set(manifest.get("approved_environments", []))
+    if env_meta.get("environment_id") not in approved_envs:
+        raise ValueError(
+            f"Current environment {env_meta.get('environment_id')!r} is not in manifest approved_environments {sorted(approved_envs)} (A4)."
+        )
+
+    approved_ds = set(manifest.get("approved_datasets", []))
+    unknown_ds = [d for d in requested_datasets if d not in approved_ds]
+    if unknown_ds:
+        raise ValueError(f"Requested datasets {unknown_ds} outside approved_datasets {sorted(approved_ds)}.")
+
+    approved_seeds = set(int(s) for s in manifest.get("approved_seeds", []))
+    unknown_seeds = [int(s) for s in requested_seeds if int(s) not in approved_seeds]
+    if unknown_seeds:
+        raise ValueError(f"Requested seeds {unknown_seeds} outside approved_seeds {sorted(approved_seeds)}.")
+
+    manifests_dir = Path(cfg["paths"]["manifests_dir"])
+    if repo_root is not None and not manifests_dir.is_absolute():
+        manifests_dir = Path(repo_root) / manifests_dir
+    for ds in requested_datasets:
+        split_path = manifests_dir / f"split_{ds}.json"
+        if not split_path.exists():
+            raise FileNotFoundError(f"Missing split manifest for approved dataset {ds!r}: {split_path}")
+        with split_path.open("r", encoding="utf-8") as f:
+            sp = json.load(f)
+        snap = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
+        if manifest.get("dataset_snapshots", {}).get(ds) != snap:
+            raise ValueError(f"Dataset snapshot mismatch for {ds!r} against freeze manifest.")
+        if manifest.get("split_ids", {}).get(ds) != str(sp.get("split_id")):
+            raise ValueError(f"Split ID mismatch for {ds!r} against freeze manifest.")
+
+    return manifest
