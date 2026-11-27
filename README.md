@@ -139,4 +139,4 @@ Because `results/` and `data/cache/` are gitignored (Amendment **A1**), export a
 - **Oracle-informed `k` in E2:** Keeping `k = d0` fixes dimensionality across noise levels without knowing which columns are noise, but assumes `d0` is known from the synthetic design.
 - **MDI feature importance bias:** `RandomForestClassifier.feature_importances_` can favor continuous/high-cardinality features (including continuous Gaussian noise).
 - **Fixed split + 3 repeat seeds:** Repeats vary noise/model/selection RNG streams on one fixed 70/15/15 split; `mean ± sample SD (ddof=1)` is descriptive only and not a statistical significance test.
-- **Kaggle thin runner:** Provided as a fallback in [kaggle_runner.ipynb](file:///d:/CS114_ML/ML_experiment/notebooks/kaggle_runner.ipynb) (**NOT RUN**; Local CPU is the approved primary environment per `D14`).
+- **Kaggle thin runner:** Provided as a fallback in [notebooks/kaggle_runner.ipynb](notebooks/kaggle_runner.ipynb) (**NOT RUN**; Local CPU is the approved primary environment per `D14`).

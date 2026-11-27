@@ -1,0 +1,36 @@
+# EXTENSION_DECISIONS.md — Nhật ký Quyết định & Amendments cho Extended Study (`research/extended-study`)
+
+**Đề tài chính thức:** *Improving Neural Network Robustness to Irrelevant Features in Tabular Data through Feature Selection*  
+**Lưu ý:** Áp dụng **chỉ** cho Extended Study trên branch `research/extended-study`. `DECISIONS.md`, `configs/experiment.yaml`, tag `v1.0.0-core` (`13870772a8331aa8de53a7eae66f5e69f9083d40`) và toàn bộ kết quả Core Study là **bất biến**.
+
+---
+
+## 1. Amendments & Decisions đã Phê duyệt (2026-11-27)
+
+| ID | Ngày | Hạng mục | Quyết định đã duyệt | Trạng thái | Nguồn phê duyệt | Ghi chú phạm vi / ảnh hưởng |
+|---|---|---|---|---|---|---|
+| **EA1** | 2026-11-27 | Independent Block Freeze Lifecycle | Tách cấu hình thành `configs/extension_a.yaml`, `configs/extension_e3.yaml`, `configs/extension_e4.yaml`; giữ `configs/experiment.yaml` byte-identical. Mỗi block có config hash, exact matrix scope, frozen commit, dependency fingerprints và freeze manifest riêng. Phân biệt **live execution check** (bắt buộc `HEAD`, config, env, scope khớp manifest) với **historical artifact verification** (không bắt buộc historical commit khớp live `HEAD`). | `APPROVED` | Technical Lead (Extended Study review 2026-11-27) | Triển khai tại `src/ext_config.py` (X1) và `analyze_extension.py` (X5) |
+| **EA2** | 2026-11-27 | Conditional Preprocessing Fix | **Chưa** phê duyệt sửa `src/preprocessing.py`. Chạy preflight Block A trước; giữ nguyên shared preprocessing nếu 2 dataset mới không cần xử lý missing values. Nếu cần policy riêng, đề xuất adapter ở extension hoặc xin duyệt riêng kèm regression tests. | `APPROVED` | Technical Lead (Extended Study review 2026-11-27) | Kiểm tra sau preflight X1 |
+| **EA3** | 2026-11-27 | E3 Scientific Invariants | Bắt buộc data-integrity audit trên toàn bộ `train_full` (gồm unused training rows) và kiểm tra duplicate feature vectors xuyên `train_full`/`val`/`test`. Giữ `E2/N100` selector seed semantics mọi sample size; Random Selection phải giữ nguyên indices giữa các sizes khi `(seed, d, k)` không đổi; refit RF trên từng subset mới. Pilot/benchmark chỉ sinh train/val noise; chỉ xác minh actual test-noise fingerprints sau final authorization. Giữ `S5 ⊂ S10 ⊂ Sfull`, `subsample_seed=43`, `E3_train_extra_v1` và kiểm equivalence 10k anchors trước reuse. | `APPROVED` | Technical Lead (Extended Study review 2026-11-27) | Áp dụng đầy đủ tại X3 |
+| **EA4** | 2026-11-27 | E3 Full-Data Benchmark Design | Validation-only benchmark gồm 4 cấu hình trên seed `42`, Local CPU, approved hyperparameters: `MiniBooNE full N0 MLP`, `MiniBooNE full N100 MLP`, `MiniBooNE full N100 RF-Filter MLP`, `jannis full N100 RF-Filter MLP`; đo wall-clock, selector/train time, peak RAM, `epochs_run`, `best_epoch`, optimizer updates. Không retune theo benchmark. **Chưa cấp quyền chạy benchmark tại X1.** | `APPROVED (design only)` | Technical Lead (Extended Study review 2026-11-27) | Gate dừng bắt buộc trong X3 |
+| **EA5** | 2026-11-27 | E4 Reuse & Timing Semantics | Chấp thuận RF ranking prefix reuse và core Random Selection; xác minh đầy đủ provenance, effective hyperparams, ordered row IDs, preprocessing recipe, noise fingerprints, selector seed/config, selected indices và artifact hashes trước Freeze-E4. Không claim bit-exact training equivalence từ metadata matching; nêu rõ Random subsets giữa các budgets không lồng nhau; tách 4 đại lượng compute (actual new RF fit, actual slicing/selection overhead, historical source RF cost, estimated standalone end-to-end cost), không double-count. | `APPROVED` | Technical Lead (Extended Study review 2026-11-27) | Áp dụng đầy đủ tại X4–X5 |
+| **EA6** | 2026-11-27 | Complete Core Artifact Preservation | Core SHA-256 inventory bao phủ đầy đủ 7 nhóm (frozen config/decisions, raw CSVs+sidecars, selected-feature JSONs+rankings, preflight/split/freeze/env manifests, tuning artifacts, summary/figures/logs, handoff ZIP + external backup ZIP). Xác minh core integrity **trước và sau mỗi extension block**, luôn read-only đối với extension pipeline. | `APPROVED` | Technical Lead (Extended Study review 2026-11-27) | Áp dụng xuyên suốt X1–X5 |
+| **ED1** | 2026-11-27 | Isolation Layer & Doc Cleanups | Chấp thuận Minimal Isolated Extension Layer, separate entrypoints (`run_extension.py`, `analyze_extension.py`), append rule mở rộng vào `AGENTS.md` (branch `research/extended-study`), sửa link cục bộ `README.md:142`, và tạo local planning checkpoint commit cho Extension Kit + plan + decisions. | `APPROVED` | Technical Lead (2026-11-27) | Thực hiện tại X1 |
+| **ED2-Download** | 2026-11-27 | OpenML 44130 & 44123 Download | Cấp quyền tải `eye_movements` (`44130`) và `house_16H` (`44123`) vào `data/cache/` để chạy preflight thật trong X1. | `APPROVED (preflight download only)` | Technical Lead (2026-11-27) | Thực hiện tại X1 |
+| **ED3 / ED4** | 2026-11-27 | E3 Subsets/Bridge & E4 Reuse Contract | Chấp thuận thiết kế nested subsets, row-aligned noise bridge, conditional 10k reuse (EA3–EA4) và conditional RF ranking reuse + timing contract (EA5). | `APPROVED (design)` | Technical Lead (2026-11-27) | Kiểm chứng trước freeze ở X3/X4 |
+| **ED5** | 2026-11-27 | Compute Env & Milestone Order | Local CPU (`cpu_threads=4`, RF `n_jobs=4`), không chạy concurrent training trên cùng CPU khi đo runtime so sánh. Thứ tự thực thi: **`X1 → X2 → X4 → X3 → X5`**. Target budget: `+204` final predictors, `+36` RF fits, tối đa `+20` tuning fits. | `APPROVED` | Technical Lead (2026-11-27) | Mọi fallback budget cần duyệt riêng |
+| **ED6** | 2026-11-27 | Per-Block Freeze & Authorization | Mỗi block (`A`, `E3`, `E4`) yêu cầu phê duyệt Freeze và Final execution riêng sau khi hoàn tất các verification gates tương ứng. | `APPROVED` | Technical Lead (2026-11-27) | Áp dụng cho X2–X4 |
+| **X1-SCOPE** | 2026-11-27 | Milestone X1 Execution Batch | Cấp quyền chạy duy nhất Milestone **X1** (planning commit, isolation/configs/tests X1, core SHA-256 inventory, core regression/dry-run, tải & preflight `eye_movements`/`house_16H`, X1 checkpoint commit; **không push**, không tuning/pilot/benchmark/freeze/final). | `APPROVED (X1 only)` | Technical Lead (2026-11-27) | Dừng sau báo cáo X1 |
+
+---
+
+## 2. Quyết định Đang Chờ Phê duyệt (`PENDING`)
+
+| ID | Hạng mục | Trạng thái | Điều kiện để chốt |
+|---|---|---|---|
+| **D6-A** | Data-integrity policies (`duplicate_policy`, `missing_policy`, `constant_policy`) cho `eye_movements` (`44130`) và `house_16H` (`44123`) | `PENDING` | Chờ kết quả preflight X1 (`EV2.1`) |
+| **ED2-PREPROC** | Có cần adapter / sửa xử lý `missing_policy` hay giữ nguyên `src/preprocessing.py` | `PENDING` | Chờ kiểm tra missing values từ preflight Block A |
+| **X2-TUNE-PILOT** | Phê duyệt chuyển sang X2 tuning & pilot Block A, sau đó Freeze-A & Final-A | `PENDING` | Chờ review kết quả X1 |
+| **X4-FREEZE-FINAL** | Phê duyệt X4 ranking audit, Freeze-E4 & Final-E4 | `PENDING` | Chờ hoàn thành X2 / kiểm chứng E4 |
+| **X3-BENCH-FREEZE** | Phê duyệt chạy 4-config validation-only full-data benchmark (EA4), sau đó Freeze-E3 & Final-E3 | `PENDING` | Chờ gate X3 |
+| **REMOTE-PUSH** | Push các commits trên `research/extended-study` lên `origin` | `PENDING` | Chờ phê duyệt riêng sau khi review |
