@@ -1,0 +1,163 @@
+study: "extended"
+study_block: "e3"
+frozen: false
+protocol_version: "1.0"
+seed_scheme_version: "v1"
+
+core_reference:
+  core_config_path: "configs/experiment.yaml"
+  expected_core_config_sha256: "9a46b8673984b49863f7b6ebc4e46913d7e57ac212694700fd534de2f65df525"
+  core_freeze_manifest: "results/manifests/freeze_manifest.json"
+  core_raw_dir: "results/raw"
+  core_selected_features_dir: "results/selected_features/final"
+  core_manifests_dir: "results/manifests"
+
+datasets:
+  MiniBooNE:
+    openml_id: 44128
+    expected_binary: true
+    expected_numeric: true
+    duplicate_policy: "drop_all_sentinel_rows_before_split"
+    sentinel_value: -999.0
+    missing_policy: "none"
+    constant_policy: "none"
+  jannis:
+    openml_id: 45021
+    expected_binary: true
+    expected_numeric: true
+    duplicate_policy: "none"
+    missing_policy: "none"
+    constant_policy: "none"
+
+e3:
+  sizes:
+    - label: "5k"
+      train_cap: 5000
+      is_anchor: false
+    - label: "10k"
+      train_cap: 10000
+      is_anchor: true
+    - label: "full"
+      train_cap: null
+      is_anchor: false
+  conditions: ["N0", "N100"]
+  subset_subsample_seed: 43
+  extra_noise_domain: "E3_train_extra_v1"
+  anchor_reuse_10k: true
+  selector_seed_experiment_semantic: "E2"
+  benchmark_validation_only_runs:
+    - dataset: "MiniBooNE"
+      size: "full"
+      condition: "N0"
+      model: "mlp"
+      repeat_seed: 42
+    - dataset: "MiniBooNE"
+      size: "full"
+      condition: "N100"
+      model: "mlp"
+      repeat_seed: 42
+    - dataset: "MiniBooNE"
+      size: "full"
+      condition: "N100"
+      model: "rf_filter"
+      repeat_seed: 42
+    - dataset: "jannis"
+      size: "full"
+      condition: "N100"
+      model: "rf_filter"
+      repeat_seed: 42
+
+preprocessing:
+  method: "quantile_normal"
+  output_distribution: "normal"
+  max_n_quantiles: 1000
+  subsample: 100000
+  random_state: 44
+
+noise:
+  distribution: "standard_normal"
+  levels:
+    N0: 0.0
+    N100: 1.0
+
+selection:
+  e2_keep_original_count: true
+  rf_final:
+    n_estimators: 300
+    criterion: "gini"
+    max_features: "sqrt"
+    min_samples_leaf: 1
+    n_jobs: 4
+
+seeds:
+  repeat_seeds: [42, 21, 84]
+  model_seed_scope: "dataset_repeat_family"
+
+models:
+  canonical_ids:
+    - "xgboost"
+    - "mlp"
+    - "rf_filter"
+    - "random_selection"
+  mlp_training:
+    threshold: 0.5
+    max_epochs: 100
+    patience: 15
+    batch_size: 256
+    weight_decay: 0.0
+  selected:
+    MiniBooNE:
+      xgboost:
+        candidate_id: "xgb_c5"
+        n_estimators: 300
+        max_depth: 8
+        learning_rate: 0.05
+        subsample: 0.8
+        colsample_bytree: 0.8
+        tree_method: "hist"
+        eval_metric: "logloss"
+        n_jobs: 4
+      mlp:
+        candidate_id: "mlp_c5"
+        hidden_dims: [128, 64]
+        lr: 0.001
+        dropout: 0.1
+    jannis:
+      xgboost:
+        candidate_id: "xgb_c5"
+        n_estimators: 300
+        max_depth: 8
+        learning_rate: 0.05
+        subsample: 0.8
+        colsample_bytree: 0.8
+        tree_method: "hist"
+        eval_metric: "logloss"
+        n_jobs: 4
+      mlp:
+        candidate_id: "mlp_c3"
+        hidden_dims: [256, 128]
+        lr: 0.001
+        dropout: 0.1
+
+evaluation:
+  primary_metric: "accuracy"
+  secondary_metric: "macro_f1"
+  optional_metric: "roc_auc"
+  labels: [0, 1]
+  macro_f1_zero_division: 0.0
+
+paths:
+  data_cache: "data/cache"
+  output_root: "results/extended/e3"
+  manifests_dir: "results/extended/e3/manifests"
+  pilot_dir: "results/extended/e3/pilot"
+  raw_dir: "results/extended/e3/raw"
+  selected_features_dir: "results/extended/e3/selected_features"
+  summary_dir: "results/extended/e3/summary"
+  figures_dir: "results/extended/e3/figures"
+  logs_dir: "results/extended/e3/logs"
+
+execution:
+  default_device: "cpu"
+  cpu_threads: 4
+  approved_environments: []

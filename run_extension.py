@@ -1,0 +1,196 @@
+"""Isolated CLI entrypoint for Extended Study (blocks a, e3, e4) — never mutates core artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import pandas as pd
+
+from src.data import fetch_openml_dataset, inspect_dataset
+from src.ext_config import (
+    build_core_artifact_inventory,
+    load_extension_config,
+    resolve_safe_extension_path,
+    summarize_extension_block_matrix,
+    verify_core_artifact_inventory,
+)
+from src.config import collect_environment_metadata
+from src.storage import write_json_atomic
+
+
+def run_extension_preflight(dataset_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fetch OpenML dataset into shared cache and write preflight/split manifests strictly inside block A."""
+    if cfg.get("study_block") != "a":
+        raise ValueError("Extension --preflight is scoped to Block A new datasets only.")
+    ds_map = cfg.get("datasets", {})
+    if dataset_name not in ds_map:
+        raise KeyError(f"Dataset {dataset_name!r} not in Block A config; available: {sorted(ds_map.keys())}")
+
+    openml_id = int(ds_map[dataset_name]["openml_id"])
+    output_root = cfg["paths"]["output_root"]
+    cache_dir = resolve_safe_extension_path(cfg["paths"]["data_cache"], "data/cache")
+    manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root)
+
+    X_df, y_series, openml_meta = fetch_openml_dataset(openml_id=openml_id, cache_dir=cache_dir)
+    report, split_manifest = inspect_dataset(
+        dataset_name=dataset_name,
+        X_df=X_df,
+        y_series=y_series,
+        openml_meta=openml_meta,
+        cfg=cfg,
+    )
+
+    # Extra read-only diagnostic check for repeated extreme / negative sentinel candidates (like -999.0).
+    numeric_cols = [c for c in X_df.columns if pd.api.types.is_numeric_dtype(X_df[c])]
+    sentinel_scan: dict[str, Any] = {}
+    if numeric_cols:
+        arr = X_df[numeric_cols].to_numpy(dtype=np.float64, copy=False)
+        for cand in (-999.0, -9999.0, -1.0):
+            all_mask = (arr == cand).all(axis=1)
+            any_mask = (arr == cand).any(axis=1)
+            sentinel_scan[str(cand)] = {
+                "n_all_sentinel_rows": int(all_mask.sum()),
+                "n_any_sentinel_rows": int(any_mask.sum()),
+            }
+    report["sentinel_scan"] = sentinel_scan
+    report["environment"] = collect_environment_metadata(
+        device=str(cfg["execution"]["default_device"]),
+        cpu_threads=int(cfg["execution"]["cpu_threads"]),
+    )
+
+    preflight_path = resolve_safe_extension_path(
+        Path(cfg["paths"]["manifests_dir"]) / f"preflight_{dataset_name}.json",
+        output_root,
+    )
+    write_json_atomic(preflight_path, report)
+
+    split_path_str: str | None = None
+    if split_manifest is not None:
+        split_path = resolve_safe_extension_path(
+            Path(cfg["paths"]["manifests_dir"]) / f"split_{dataset_name}.json",
+            output_root,
+        )
+        write_json_atomic(
+            split_path,
+            {
+                "dataset": dataset_name,
+                "openml_id": openml_id,
+                "raw_snapshot_sha256": report["raw_snapshot_sha256"],
+                "processed_snapshot_sha256": report["processed_snapshot_sha256"],
+                "snapshot_sha256": report["processed_snapshot_sha256"],
+                "duplicate_policy": report["deduplication"]["duplicate_policy"],
+                "n_rows_raw": report["deduplication"]["n_rows_raw"],
+                "n_rows_processed": report["deduplication"]["n_rows_processed"],
+                "n_rows_dropped": report["deduplication"]["n_rows_dropped"],
+                **split_manifest,
+            },
+        )
+        split_path_str = str(split_path)
+
+    compact = {
+        "dataset": report["dataset"],
+        "openml": report["openml"],
+        "raw_snapshot_sha256": report["raw_snapshot_sha256"],
+        "processed_snapshot_sha256": report["processed_snapshot_sha256"],
+        "n_samples_raw": report["n_samples_raw"],
+        "n_samples": report["n_samples"],
+        "n_features": report["n_features"],
+        "non_numeric_columns": report["non_numeric_columns"],
+        "missing_values_total": report["missing_values_total"],
+        "non_finite_total": report["non_finite_total"],
+        "constant_columns": report["constant_columns"],
+        "target": report["target"],
+        "raw_duplicates": report["raw_duplicates"],
+        "splits": report["splits"],
+        "duplicates_cross_split": (report["duplicates"] or {}).get("cross_split"),
+        "sentinel_scan": sentinel_scan,
+        "integrity_flags": report["integrity_flags"],
+        "requires_d6_decision": report["requires_d6_decision"],
+        "preflight_manifest": str(preflight_path),
+        "split_manifest": split_path_str,
+    }
+    print(json.dumps(compact, indent=2, ensure_ascii=False))
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Isolated Extended Study CLI (blocks a, e3, e4). Never modifies core artifacts."
+    )
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument("--dry-run", action="store_true", help="Print expected extension matrix counts without running.")
+    mode_group.add_argument("--preflight", action="store_true", help="Fetch and inspect new Block A dataset schema/duplicates only.")
+    mode_group.add_argument("--core-inventory", action="store_true", help="Build full 7-category SHA-256 inventory of core artifacts.")
+    mode_group.add_argument("--verify-core-inventory", action="store_true", help="Verify core artifacts against saved SHA-256 baseline.")
+    mode_group.add_argument("--tune", action="store_true", help="Run Block A validation-only tuning (pending X2 authorization).")
+    mode_group.add_argument("--pilot", action="store_true", help="Run validation-only extension pilot (pending X2/X3/X4).")
+    mode_group.add_argument("--benchmark", action="store_true", help="Run X3 validation-only full-data benchmark (pending X3 authorization).")
+    mode_group.add_argument("--generate-freeze-manifest", action="store_true", help="Generate block-scoped post-commit freeze manifest.")
+    mode_group.add_argument("--final", action="store_true", help="Run authorized block final evaluation (fail-closed).")
+
+    parser.add_argument("--block", default=None, choices=("a", "e3", "e4"), help="Extension block ID (required for block operations).")
+    parser.add_argument("--config", default=None, help="Path to block YAML config (defaults to configs/extension_<block>.yaml).")
+    parser.add_argument("--dataset", default=None, help="Target dataset name.")
+    parser.add_argument("--baseline", default="results/extended/logs/core_inventory_baseline.json", help="Baseline inventory JSON path.")
+    parser.add_argument("--out", default="results/extended/logs/core_inventory_baseline.json", help="Output path for inventory JSON.")
+    parser.add_argument("--freeze-manifest", default=None, help="Block freeze manifest path (required for --final).")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.core_inventory:
+        out_path = resolve_safe_extension_path(args.out, "results/extended")
+        inv = build_core_artifact_inventory()
+        write_json_atomic(out_path, inv)
+        print(json.dumps({"status": "WROTE", "out": str(out_path), "core_file_count": inv["core_file_count"], "external_backup": inv["external_backup"]}, indent=2))
+        return 0
+
+    if args.verify_core_inventory:
+        base_path = resolve_safe_extension_path(args.baseline, "results/extended")
+        res = verify_core_artifact_inventory(base_path)
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 2
+
+    if not args.block:
+        parser.error("--block {a,e3,e4} is required for this mode.")
+
+    cfg_path = Path(args.config) if args.config else Path(f"configs/extension_{args.block}.yaml")
+    cfg = load_extension_config(cfg_path)
+    if cfg["study_block"] != args.block:
+        print(f"ERROR: Config study_block={cfg['study_block']!r} != --block {args.block!r}.", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(json.dumps(summarize_extension_block_matrix(cfg), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.preflight:
+        if not args.dataset:
+            parser.error("--preflight requires --dataset <name>.")
+        run_extension_preflight(args.dataset, cfg)
+        return 0
+
+    if args.final:
+        print(
+            f"ERROR: Block {args.block!r} final evaluation is blocked in X1 (frozen={cfg.get('frozen')}, requires post-commit block freeze manifest).",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(
+        f"ERROR: Requested mode for block {args.block!r} is not authorized in X1 (X1 allows --dry-run, --preflight, and core inventory checks only).",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
