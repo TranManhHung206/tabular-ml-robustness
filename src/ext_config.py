@@ -419,20 +419,34 @@ CORE_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
     ("core_selected_features", "results/selected_features"),
     ("core_manifests", "results/manifests"),
     ("core_tuning", "results/tuning"),
+    ("core_pilot", "results/pilot"),
     ("core_summary", "results/summary"),
     ("core_figures", "results/figures"),
     ("core_logs", "results/logs"),
     ("core_handoff", "results/handoff"),
 )
 
+CORE_INVENTORY_DIRS_V1_0: tuple[str, ...] = (
+    "results/raw",
+    "results/selected_features",
+    "results/manifests",
+    "results/tuning",
+    "results/summary",
+    "results/figures",
+    "results/logs",
+    "results/handoff",
+)
+
 
 def build_core_artifact_inventory(
     repo_root: Path | None = None,
     external_backup_path: Path | None = DEFAULT_EXTERNAL_CORE_BACKUP,
+    tracked_dirs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Compute SHA-256 inventory across all 7 immutable core artifact categories (EA6, EV1.1)."""
+    """Compute SHA-256 inventory across all immutable core artifact categories (EA6, EV1.1)."""
     root = (repo_root or Path.cwd()).resolve()
     entries: dict[str, dict[str, Any]] = {}
+    dir_filter = set(tracked_dirs) if tracked_dirs is not None else {d for _, d in CORE_INVENTORY_DIRS}
 
     for cat, rel_file in (
         ("core_config_decisions", "configs/experiment.yaml"),
@@ -447,6 +461,8 @@ def build_core_artifact_inventory(
             }
 
     for cat, rel_dir in CORE_INVENTORY_DIRS:
+        if rel_dir not in dir_filter:
+            continue
         dir_path = root / rel_dir
         if not dir_path.exists():
             continue
@@ -467,8 +483,10 @@ def build_core_artifact_inventory(
             "sha256": _sha256_file(external_backup_path),
         }
 
+    version = "1.0" if tracked_dirs == CORE_INVENTORY_DIRS_V1_0 else "1.1"
     return {
-        "inventory_version": "1.0",
+        "inventory_version": version,
+        "tracked_dirs": sorted(dir_filter),
         "core_file_count": len(entries),
         "files": entries,
         "external_backup": external_entry,
@@ -486,7 +504,19 @@ def verify_core_artifact_inventory(
     if ext_arg is None and baseline.get("external_backup"):
         ext_arg = Path(baseline["external_backup"]["path"])
 
-    current = build_core_artifact_inventory(repo_root=repo_root, external_backup_path=ext_arg)
+    tracked_dirs_raw = baseline.get("tracked_dirs")
+    if tracked_dirs_raw is not None:
+        tracked_dirs = tuple(str(d) for d in tracked_dirs_raw)
+    elif baseline.get("inventory_version") == "1.0":
+        tracked_dirs = CORE_INVENTORY_DIRS_V1_0
+    else:
+        tracked_dirs = None
+
+    current = build_core_artifact_inventory(
+        repo_root=repo_root,
+        external_backup_path=ext_arg,
+        tracked_dirs=tracked_dirs,
+    )
     base_files = baseline.get("files", {})
     cur_files = current.get("files", {})
 
@@ -508,6 +538,7 @@ def verify_core_artifact_inventory(
     ok = not missing and not added and not modified and not ext_mismatch
     return {
         "status": "PASS" if ok else "FAIL",
+        "inventory_version": baseline.get("inventory_version", "1.0"),
         "baseline_count": len(base_files),
         "current_count": len(cur_files),
         "modified": modified,

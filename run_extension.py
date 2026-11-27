@@ -19,6 +19,7 @@ from src.ext_config import (
     summarize_extension_block_matrix,
     verify_core_artifact_inventory,
 )
+from src.ext_runner import run_block_a_pilot, run_block_a_tuning
 from src.config import collect_environment_metadata
 from src.storage import write_json_atomic
 
@@ -136,6 +137,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--block", default=None, choices=("a", "e3", "e4"), help="Extension block ID (required for block operations).")
     parser.add_argument("--config", default=None, help="Path to block YAML config (defaults to configs/extension_<block>.yaml).")
     parser.add_argument("--dataset", default=None, help="Target dataset name.")
+    parser.add_argument("--seed", type=int, default=None, help="Repeat seed (e.g., 42, 21, 84).")
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"), help="Compute device.")
+    parser.add_argument("--resume", action="store_true", help="Skip completed valid runs matching execution_key.")
     parser.add_argument("--baseline", default="results/extended/logs/core_inventory_baseline.json", help="Baseline inventory JSON path.")
     parser.add_argument("--out", default="results/extended/logs/core_inventory_baseline.json", help="Output path for inventory JSON.")
     parser.add_argument("--freeze-manifest", default=None, help="Block freeze manifest path (required for --final).")
@@ -178,15 +182,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_extension_preflight(args.dataset, cfg)
         return 0
 
+    if args.tune:
+        if args.block != "a":
+            print(f"ERROR: --tune is only defined for block 'a', got {args.block!r}.", file=sys.stderr)
+            return 2
+        if not args.dataset:
+            parser.error("--tune requires --dataset <name>.")
+        run_block_a_tuning(args.dataset, str(args.device), cfg, resume=bool(args.resume))
+        return 0
+
+    if args.pilot:
+        if args.block != "a":
+            print(f"ERROR: --pilot for block {args.block!r} is not authorized in X2a.", file=sys.stderr)
+            return 2
+        if not args.dataset or args.seed is None:
+            parser.error("--pilot requires --dataset <name> and --seed <int>.")
+        run_block_a_pilot(args.dataset, int(args.seed), str(args.device), cfg)
+        return 0
+
     if args.final:
         print(
-            f"ERROR: Block {args.block!r} final evaluation is blocked in X1 (frozen={cfg.get('frozen')}, requires post-commit block freeze manifest).",
+            f"ERROR: Block {args.block!r} final evaluation is blocked in X2a (frozen={cfg.get('frozen')}, requires post-commit block freeze manifest).",
             file=sys.stderr,
         )
         return 2
 
     print(
-        f"ERROR: Requested mode for block {args.block!r} is not authorized in X1 (X1 allows --dry-run, --preflight, and core inventory checks only).",
+        f"ERROR: Requested mode for block {args.block!r} is not authorized in X2a (X2a allows --dry-run, --preflight, Block A --tune/--pilot, and core inventory checks only).",
         file=sys.stderr,
     )
     return 2
