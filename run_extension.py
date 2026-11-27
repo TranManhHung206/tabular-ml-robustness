@@ -13,13 +13,16 @@ import pandas as pd
 
 from src.data import fetch_openml_dataset, inspect_dataset
 from src.ext_config import (
+    build_block_a_freeze_scope,
     build_core_artifact_inventory,
+    collect_block_a_dependency_fingerprints,
+    generate_extension_freeze_manifest,
     load_extension_config,
     resolve_safe_extension_path,
     summarize_extension_block_matrix,
     verify_core_artifact_inventory,
 )
-from src.ext_runner import run_block_a_pilot, run_block_a_tuning
+from src.ext_runner import run_block_a_final, run_block_a_pilot, run_block_a_tuning
 from src.config import collect_environment_metadata
 from src.storage import write_json_atomic
 
@@ -140,8 +143,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="Repeat seed (e.g., 42, 21, 84).")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"), help="Compute device.")
     parser.add_argument("--resume", action="store_true", help="Skip completed valid runs matching execution_key.")
+    parser.add_argument("--all", action="store_true", help="Run all approved cells in block freeze manifest.")
+    parser.add_argument("--approved-by", default="", help="Human Technical Lead name for --generate-freeze-manifest.")
+    parser.add_argument("--decisions-ref", default="", help="EXTENSION_DECISIONS.md reference for --generate-freeze-manifest.")
     parser.add_argument("--baseline", default="results/extended/logs/core_inventory_baseline.json", help="Baseline inventory JSON path.")
-    parser.add_argument("--out", default="results/extended/logs/core_inventory_baseline.json", help="Output path for inventory JSON.")
+    parser.add_argument("--out", default=None, help="Output JSON path for inventory or block freeze manifest.")
+    parser.add_argument("--external-backup", default=None, help="Optional explicit path to external core backup ZIP.")
     parser.add_argument("--freeze-manifest", default=None, help="Block freeze manifest path (required for --final).")
     return parser
 
@@ -150,16 +157,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    ext_backup = Path(args.external_backup) if args.external_backup else None
+
     if args.core_inventory:
-        out_path = resolve_safe_extension_path(args.out, "results/extended")
-        inv = build_core_artifact_inventory()
+        target_out = args.out or "results/extended/logs/core_inventory_baseline.json"
+        out_path = resolve_safe_extension_path(target_out, "results/extended")
+        inv = (
+            build_core_artifact_inventory(external_backup_path=ext_backup)
+            if ext_backup is not None
+            else build_core_artifact_inventory()
+        )
         write_json_atomic(out_path, inv)
         print(json.dumps({"status": "WROTE", "out": str(out_path), "core_file_count": inv["core_file_count"], "external_backup": inv["external_backup"]}, indent=2))
         return 0
 
     if args.verify_core_inventory:
         base_path = resolve_safe_extension_path(args.baseline, "results/extended")
-        res = verify_core_artifact_inventory(base_path)
+        res = (
+            verify_core_artifact_inventory(base_path, external_backup_path=ext_backup)
+            if ext_backup is not None
+            else verify_core_artifact_inventory(base_path)
+        )
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 2
 
@@ -193,22 +211,73 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.pilot:
         if args.block != "a":
-            print(f"ERROR: --pilot for block {args.block!r} is not authorized in X2a.", file=sys.stderr)
+            print(f"ERROR: --pilot for block {args.block!r} is not authorized.", file=sys.stderr)
             return 2
         if not args.dataset or args.seed is None:
             parser.error("--pilot requires --dataset <name> and --seed <int>.")
         run_block_a_pilot(args.dataset, int(args.seed), str(args.device), cfg)
         return 0
 
+    if args.generate_freeze_manifest:
+        if args.block != "a":
+            print(
+                f"ERROR: --generate-freeze-manifest for block {args.block!r} is not implemented/authorized yet.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            env_meta = collect_environment_metadata(
+                device=str(args.device),
+                cpu_threads=int(cfg["execution"]["cpu_threads"]),
+            )
+            approved_envs = list(cfg["execution"].get("approved_environments", [])) or [env_meta["environment_id"]]
+            scope = build_block_a_freeze_scope(cfg)
+            deps = collect_block_a_dependency_fingerprints(cfg)
+            manifest = generate_extension_freeze_manifest(
+                cfg=cfg,
+                approved_environments=approved_envs,
+                decisions_approval_ref=str(args.decisions_ref),
+                approved_by_human=str(args.approved_by),
+                dependency_fingerprints=deps,
+                scope_payload=scope,
+            )
+            target_out = args.out or f"{cfg['paths']['manifests_dir']}/freeze_manifest_a.json"
+            out_path = resolve_safe_extension_path(target_out, str(cfg["paths"]["output_root"]))
+            write_json_atomic(out_path, manifest)
+            print(json.dumps({"status": "WROTE_FREEZE_MANIFEST", "out": str(out_path), "config_id": manifest["config_id"]}, indent=2))
+            return 0
+        except Exception as exc:
+            print(f"ERROR: Block A freeze manifest generation blocked: {exc}", file=sys.stderr)
+            return 2
+
     if args.final:
-        print(
-            f"ERROR: Block {args.block!r} final evaluation is blocked in X2a (frozen={cfg.get('frozen')}, requires post-commit block freeze manifest).",
-            file=sys.stderr,
-        )
-        return 2
+        if args.block != "a":
+            print(
+                f"ERROR: Block {args.block!r} final evaluation is blocked (requires block-specific implementation & freeze authorization).",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.freeze_manifest:
+            print("ERROR: --final requires --freeze-manifest <path> (fail-closed).", file=sys.stderr)
+            return 2
+        try:
+            run_block_a_final(
+                cfg=cfg,
+                freeze_manifest_path=Path(args.freeze_manifest),
+                device=str(args.device),
+                dataset=args.dataset,
+                seed=args.seed,
+                run_all=bool(args.all),
+                resume=bool(args.resume),
+                validation_mode="live",
+            )
+            return 0
+        except Exception as exc:
+            print(f"ERROR: Block A final evaluation blocked: {exc}", file=sys.stderr)
+            return 2
 
     print(
-        f"ERROR: Requested mode for block {args.block!r} is not authorized in X2a (X2a allows --dry-run, --preflight, Block A --tune/--pilot, and core inventory checks only).",
+        f"ERROR: Requested mode for block {args.block!r} is not authorized in current phase.",
         file=sys.stderr,
     )
     return 2

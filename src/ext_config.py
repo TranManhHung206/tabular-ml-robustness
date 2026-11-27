@@ -14,6 +14,7 @@ from src.config import (
     _get_git_state,
     compute_canonical_hash,
     compute_config_sha256,
+    compute_effective_model_config_hash,
     derive_noise_seeds,
     derive_seed,
 )
@@ -32,9 +33,18 @@ FORBIDDEN_CORE_TARGETS: tuple[str, ...] = (
     "results/handoff",
     "results/logs",
 )
-DEFAULT_EXTERNAL_CORE_BACKUP = Path(
-    r"d:\CS114_ML\ML_experiment_core_backup\CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip"
-)
+DEFAULT_EXTERNAL_CORE_BACKUP_FILENAME = "CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip"
+_AUTO_EXTERNAL_BACKUP: Any = object()
+
+
+def resolve_default_external_core_backup(repo_root: Path | None = None) -> Path | None:
+    """Resolve optional sibling/env core backup ZIP path without hardcoding personal host paths."""
+    env_override = os.environ.get("CS114_CORE_BACKUP_ZIP", "").strip()
+    if env_override:
+        return Path(env_override)
+    root = (repo_root or Path.cwd()).resolve()
+    candidate = root.parent / f"{root.name}_core_backup" / DEFAULT_EXTERNAL_CORE_BACKUP_FILENAME
+    return candidate if candidate.exists() else None
 
 
 def _has_reparse_or_link(path: Path) -> bool:
@@ -290,6 +300,20 @@ def generate_extension_freeze_manifest(
     block = str(cfg["study_block"])
     if not cfg.get("frozen", False):
         raise ValueError(f"Cannot freeze extension block {block!r} when cfg['frozen'] is False.")
+    if block == "a":
+        selected = cfg.get("models", {}).get("selected", {})
+        for ds in cfg.get("datasets", {}):
+            ds_sel = selected.get(ds) if isinstance(selected, dict) else None
+            if (
+                not isinstance(ds_sel, dict)
+                or not isinstance(ds_sel.get("xgboost"), dict)
+                or not ds_sel["xgboost"]
+                or not isinstance(ds_sel.get("mlp"), dict)
+                or not ds_sel["mlp"]
+            ):
+                raise ValueError(
+                    f"Block 'a' freeze requires non-empty selected xgboost/mlp hyperparameter dicts for {ds!r}."
+                )
     if not approved_by_human.strip() or approved_by_human.strip().upper() in ("PENDING", "TODO", "AUTO"):
         raise ValueError("approved_by_human must name the Technical Lead authorizing this block freeze.")
     if not decisions_approval_ref.strip() or decisions_approval_ref.strip().upper() == "PENDING":
@@ -343,7 +367,12 @@ def validate_extension_freeze_manifest(
     validate_extension_config(cfg, repo_root=repo_root)
     if not manifest_path.exists():
         raise FileNotFoundError(f"Extension freeze manifest not found: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in extension freeze manifest {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid extension freeze manifest JSON structure.")
 
     if manifest.get("manifest_kind") != "extension_block_freeze":
         raise ValueError(
@@ -440,7 +469,7 @@ CORE_INVENTORY_DIRS_V1_0: tuple[str, ...] = (
 
 def build_core_artifact_inventory(
     repo_root: Path | None = None,
-    external_backup_path: Path | None = DEFAULT_EXTERNAL_CORE_BACKUP,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
     tracked_dirs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Compute SHA-256 inventory across all immutable core artifact categories (EA6, EV1.1)."""
@@ -475,12 +504,17 @@ def build_core_artifact_inventory(
                     "sha256": _sha256_file(fp),
                 }
 
+    resolved_ext: Path | None = (
+        resolve_default_external_core_backup(repo_root=root)
+        if external_backup_path is _AUTO_EXTERNAL_BACKUP
+        else external_backup_path
+    )
     external_entry: dict[str, Any] | None = None
-    if external_backup_path is not None and external_backup_path.exists():
+    if resolved_ext is not None and resolved_ext.exists():
         external_entry = {
-            "path": str(external_backup_path),
-            "size_bytes": external_backup_path.stat().st_size,
-            "sha256": _sha256_file(external_backup_path),
+            "path": str(resolved_ext),
+            "size_bytes": resolved_ext.stat().st_size,
+            "sha256": _sha256_file(resolved_ext),
         }
 
     version = "1.0" if tracked_dirs == CORE_INVENTORY_DIRS_V1_0 else "1.1"
@@ -496,13 +530,16 @@ def build_core_artifact_inventory(
 def verify_core_artifact_inventory(
     baseline_path: Path,
     repo_root: Path | None = None,
-    external_backup_path: Path | None = DEFAULT_EXTERNAL_CORE_BACKUP,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
 ) -> dict[str, Any]:
     """Compare live core files & external backup against baseline SHA-256 inventory (EA6, EV1.1)."""
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-    ext_arg = external_backup_path
-    if ext_arg is None and baseline.get("external_backup"):
-        ext_arg = Path(baseline["external_backup"]["path"])
+    if external_backup_path is _AUTO_EXTERNAL_BACKUP:
+        ext_arg = resolve_default_external_core_backup(repo_root=repo_root)
+        if ext_arg is None and baseline.get("external_backup"):
+            ext_arg = Path(baseline["external_backup"]["path"])
+    else:
+        ext_arg = external_backup_path
 
     tracked_dirs_raw = baseline.get("tracked_dirs")
     if tracked_dirs_raw is not None:
@@ -636,3 +673,96 @@ def summarize_extension_block_matrix(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     raise ValueError(f"Unsupported extension block: {block!r}")
+
+
+def build_block_a_freeze_scope(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Build exact approved Block A freeze scope and matrix counts."""
+    if cfg.get("study") != "extended" or cfg.get("study_block") != "a":
+        raise ValueError(f"Expected Block A config, got study_block={cfg.get('study_block')!r}.")
+    summary = summarize_extension_block_matrix(cfg)
+    datasets = list(summary["datasets"])
+    repeat_seeds = [int(s) for s in summary["repeat_seeds"]]
+    # 8 selected-feature JSONs per dataset-repeat: E1 (2) + E2 N25/N50/N100 (6)
+    expected_sel_jsons = len(datasets) * len(repeat_seeds) * 8
+    return {
+        "datasets": datasets,
+        "experiments": ["E1", "E2"],
+        "conditions": list(cfg["noise"]["levels"].keys()),
+        "models": list(cfg["models"]["canonical_ids"]),
+        "repeat_seeds": repeat_seeds,
+        "expected_unique_predictor_fits": int(summary["unique_new_predictor_fits"]),
+        "expected_rf_selector_fits": int(summary["new_rf_selector_fits"]),
+        "expected_selected_feature_jsons": expected_sel_jsons,
+        "expected_alias_rows": int(summary["new_alias_rows"]),
+        "expected_logical_rows": int(summary["logical_result_rows_block"]),
+    }
+
+
+def collect_block_a_dependency_fingerprints(
+    cfg: dict[str, Any],
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Collect post-D6 snapshot/split/core/selected-model dependency fingerprints for Block A (EA1, EV1.5)."""
+    if cfg.get("study") != "extended" or cfg.get("study_block") != "a":
+        raise ValueError(f"Expected Block A config, got study_block={cfg.get('study_block')!r}.")
+
+    root = (repo_root or Path.cwd()).resolve()
+    output_root = str(cfg["paths"]["output_root"])
+    manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root, repo_root=root)
+
+    selected = cfg.get("models", {}).get("selected", {})
+    mlp_train_cfg = cfg["models"]["mlp_training"]
+    selected_hashes: dict[str, dict[str, str]] = {}
+    dataset_snapshots: dict[str, str] = {}
+    raw_snapshots: dict[str, str] = {}
+    split_ids: dict[str, str] = {}
+    duplicate_policies: dict[str, str] = {}
+
+    for ds, ds_cfg in cfg.get("datasets", {}).items():
+        ds_sel = selected.get(ds) if isinstance(selected, dict) else None
+        if (
+            not isinstance(ds_sel, dict)
+            or not isinstance(ds_sel.get("xgboost"), dict)
+            or "n_estimators" not in ds_sel["xgboost"]
+            or not isinstance(ds_sel.get("mlp"), dict)
+            or "hidden_dims" not in ds_sel["mlp"]
+        ):
+            raise ValueError(
+                f"Block A config missing full effective selected xgboost/mlp hyperparameters for {ds!r}."
+            )
+        selected_hashes[ds] = {
+            "xgboost": compute_effective_model_config_hash("xgboost", ds_sel["xgboost"]),
+            "mlp": compute_effective_model_config_hash("mlp", ds_sel["mlp"], mlp_train_cfg),
+        }
+
+        split_path = manifests_dir / f"split_{ds}.json"
+        if not split_path.exists():
+            raise FileNotFoundError(f"Missing Block A split manifest for {ds!r}: {split_path}")
+        sp = json.loads(split_path.read_text(encoding="utf-8"))
+        dataset_snapshots[ds] = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
+        raw_snapshots[ds] = str(sp.get("raw_snapshot_sha256", ""))
+        split_ids[ds] = str(sp["split_id"])
+        duplicate_policies[ds] = str(sp.get("duplicate_policy", ds_cfg.get("duplicate_policy", "")))
+
+    core_ref = cfg["core_reference"]
+    expected_core_sha = str(core_ref["expected_core_config_sha256"])
+    core_cfg_path = root / str(core_ref["core_config_path"])
+    if core_cfg_path.exists():
+        with core_cfg_path.open("r", encoding="utf-8") as f:
+            core_cfg = yaml.safe_load(f)
+        actual_core_sha = compute_config_sha256(core_cfg)
+        if actual_core_sha != expected_core_sha:
+            raise ValueError(
+                f"Immutable core config SHA-256 mismatch: expected={expected_core_sha}, actual={actual_core_sha}."
+            )
+    else:
+        actual_core_sha = expected_core_sha
+
+    return {
+        "core_config_sha256": actual_core_sha,
+        "dataset_snapshots": dataset_snapshots,
+        "raw_snapshots": raw_snapshots,
+        "split_ids": split_ids,
+        "duplicate_policies": duplicate_policies,
+        "selected_model_config_hashes": selected_hashes,
+    }
