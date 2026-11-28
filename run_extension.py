@@ -140,10 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--block", default=None, choices=("a", "e3", "e4"), help="Extension block ID (required for block operations).")
     parser.add_argument("--config", default=None, help="Path to block YAML config (defaults to configs/extension_<block>.yaml).")
     parser.add_argument("--dataset", default=None, help="Target dataset name.")
-    parser.add_argument("--seed", type=int, default=None, help="Repeat seed (e.g., 42, 21, 84).")
+    parser.add_argument("--seed", type=int, default=None, help="Single repeat seed (e.g., 42, 21, 84).")
+    parser.add_argument("--seeds", default=None, help="Comma-separated repeat seeds for authorized batch (e.g., 21,84).")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"), help="Compute device.")
     parser.add_argument("--resume", action="store_true", help="Skip completed valid runs matching execution_key.")
     parser.add_argument("--all", action="store_true", help="Run all approved cells in block freeze manifest.")
+    parser.add_argument("--batch-id", default="", help="Human-authorized execution batch label (F3, recorded in batch log).")
+    parser.add_argument("--batch-auth-ref", default="", help="Batch authorization reference (F3, recorded in batch log).")
     parser.add_argument("--approved-by", default="", help="Human Technical Lead name for --generate-freeze-manifest.")
     parser.add_argument("--decisions-ref", default="", help="EXTENSION_DECISIONS.md reference for --generate-freeze-manifest.")
     parser.add_argument("--baseline", default="results/extended/logs/core_inventory_baseline.json", help="Baseline inventory JSON path.")
@@ -260,17 +263,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.freeze_manifest:
             print("ERROR: --final requires --freeze-manifest <path> (fail-closed).", file=sys.stderr)
             return 2
+        parsed_seeds: list[int] | None = None
+        if args.seeds is not None:
+            parsed_seeds = [int(x.strip()) for x in str(args.seeds).split(",") if x.strip()]
         try:
-            run_block_a_final(
+            batch_out = run_block_a_final(
                 cfg=cfg,
                 freeze_manifest_path=Path(args.freeze_manifest),
                 device=str(args.device),
                 dataset=args.dataset,
                 seed=args.seed,
+                seeds=parsed_seeds,
                 run_all=bool(args.all),
                 resume=bool(args.resume),
                 validation_mode="live",
+                batch_id=str(args.batch_id) or None,
+                batch_auth_ref=str(args.batch_auth_ref) or None,
             )
+            print(json.dumps(batch_out["summary"], indent=2, ensure_ascii=False))
+            if not batch_out["batch_complete"]:
+                print(
+                    f"ERROR: Block A final batch incomplete: failed_or_incomplete_cells={batch_out['summary']['failed_or_incomplete_cells']}.",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
         except Exception as exc:
             print(f"ERROR: Block A final evaluation blocked: {exc}", file=sys.stderr)

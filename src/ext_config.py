@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+import numpy as np
 import yaml
 
 from src.config import (
@@ -18,6 +20,7 @@ from src.config import (
     derive_noise_seeds,
     derive_seed,
 )
+from src.metrics import compute_selection_diagnostics
 
 VALID_EXTENSION_BLOCKS: frozenset[str] = frozenset({"a", "e3", "e4"})
 FORBIDDEN_CORE_TARGETS: tuple[str, ...] = (
@@ -698,11 +701,257 @@ def build_block_a_freeze_scope(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def to_repo_relative_posix(path: Path, repo_root: Path | None = None) -> str:
+    """Convert an isolated output path inside repo_root into a portable repository-relative POSIX string (F5)."""
+    root = (repo_root or Path.cwd()).resolve()
+    rel = path.resolve().relative_to(root).as_posix()
+    if not _is_relative_clean_string(rel):
+        raise ValueError(f"Non-portable relative path derived from {path!r}: {rel!r}")
+    return rel
+
+
+def _is_strictly_increasing_int_list(vals: Any) -> bool:
+    return (
+        isinstance(vals, list)
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in vals)
+        and all(vals[i] < vals[i + 1] for i in range(len(vals) - 1))
+    )
+
+
+def verify_split_manifest_integrity(
+    split_manifest: dict[str, Any],
+    split_path: Path | None = None,
+) -> dict[str, Any]:
+    """Verify canonical split_id, ordered disjoint indices/row IDs, counts, and SHA-256 digests (F1)."""
+    if not isinstance(split_manifest, dict):
+        raise ValueError("Split manifest must be a JSON object.")
+
+    required_core_keys = (
+        "split_seed",
+        "subsample_seed",
+        "train_cap",
+        "train_frac",
+        "val_frac",
+        "test_frac",
+        "train_full_indices",
+        "train_used_indices",
+        "val_indices",
+        "test_indices",
+        "train_full_original_row_ids",
+        "train_used_original_row_ids",
+        "val_original_row_ids",
+        "test_original_row_ids",
+    )
+    missing = [k for k in required_core_keys if k not in split_manifest]
+    if missing:
+        raise ValueError(f"Split manifest missing canonical keys: {missing}")
+
+    split_core = {
+        "split_seed": int(split_manifest["split_seed"]),
+        "subsample_seed": int(split_manifest["subsample_seed"]),
+        "train_cap": int(split_manifest["train_cap"]),
+        "train_frac": float(split_manifest["train_frac"]),
+        "val_frac": float(split_manifest["val_frac"]),
+        "test_frac": float(split_manifest["test_frac"]),
+        "train_full_indices": split_manifest["train_full_indices"],
+        "train_used_indices": split_manifest["train_used_indices"],
+        "val_indices": split_manifest["val_indices"],
+        "test_indices": split_manifest["test_indices"],
+        "train_full_original_row_ids": split_manifest["train_full_original_row_ids"],
+        "train_used_original_row_ids": split_manifest["train_used_original_row_ids"],
+        "val_original_row_ids": split_manifest["val_original_row_ids"],
+        "test_original_row_ids": split_manifest["test_original_row_ids"],
+    }
+
+    for key in required_core_keys[6:]:
+        if not _is_strictly_increasing_int_list(split_core[key]):
+            raise ValueError(f"Split manifest {key!r} must be strictly increasing non-negative integers.")
+
+    for idx_key, orig_key in (
+        ("train_full_indices", "train_full_original_row_ids"),
+        ("train_used_indices", "train_used_original_row_ids"),
+        ("val_indices", "val_original_row_ids"),
+        ("test_indices", "test_original_row_ids"),
+    ):
+        if len(split_core[idx_key]) != len(split_core[orig_key]):
+            raise ValueError(f"Split manifest length mismatch between {idx_key!r} and {orig_key!r}.")
+
+    tf_idx, tu_idx = split_core["train_full_indices"], split_core["train_used_indices"]
+    va_idx, te_idx = split_core["val_indices"], split_core["test_indices"]
+    tf_orig, tu_orig = split_core["train_full_original_row_ids"], split_core["train_used_original_row_ids"]
+    va_orig, te_orig = split_core["val_original_row_ids"], split_core["test_original_row_ids"]
+
+    set_tf_idx, set_tu_idx, set_va_idx, set_te_idx = set(tf_idx), set(tu_idx), set(va_idx), set(te_idx)
+    if not (set_tf_idx.isdisjoint(set_va_idx) and set_tf_idx.isdisjoint(set_te_idx) and set_va_idx.isdisjoint(set_te_idx)):
+        raise ValueError("Split manifest positions across train_full/val/test overlap.")
+    if not set_tu_idx.issubset(set_tf_idx):
+        raise ValueError("Split manifest train_used_indices is not a subset of train_full_indices.")
+
+    n_total = len(tf_idx) + len(va_idx) + len(te_idx)
+    if (set_tf_idx | set_va_idx | set_te_idx) != set(range(n_total)):
+        raise ValueError("Split manifest indices do not form an exact partition of [0, n_total).")
+
+    set_tf_orig, set_tu_orig, set_va_orig, set_te_orig = set(tf_orig), set(tu_orig), set(va_orig), set(te_orig)
+    if not (set_tf_orig.isdisjoint(set_va_orig) and set_tf_orig.isdisjoint(set_te_orig) and set_va_orig.isdisjoint(set_te_orig)):
+        raise ValueError("Split manifest original row IDs across train_full/val/test overlap.")
+    if not set_tu_orig.issubset(set_tf_orig):
+        raise ValueError("Split manifest train_used_original_row_ids is not a subset of train_full_original_row_ids.")
+    pos_to_orig = {p: o for p, o in zip(tf_idx, tf_orig)}
+    if [pos_to_orig[p] for p in tu_idx] != tu_orig:
+        raise ValueError("Split manifest train_used original row IDs do not align with train_full mapping.")
+
+    expected_split_id = f"split_{compute_canonical_hash(split_core, length=12)}"
+    if str(split_manifest.get("split_id")) != expected_split_id:
+        raise ValueError(
+            f"Split manifest canonical split_id mismatch: declared={split_manifest.get('split_id')!r}, computed={expected_split_id!r}."
+        )
+
+    counts = split_manifest.get("counts")
+    if not isinstance(counts, dict):
+        raise ValueError("Split manifest missing 'counts' mapping.")
+    expected_counts = {
+        "n_total": n_total,
+        "n_train_full": len(tf_idx),
+        "n_train_used": len(tu_idx),
+        "n_train_discarded": len(tf_idx) - len(tu_idx),
+        "n_val": len(va_idx),
+        "n_test": len(te_idx),
+    }
+    for ck, cv in expected_counts.items():
+        if int(counts.get(ck, -1)) != cv:
+            raise ValueError(f"Split manifest counts[{ck!r}]={counts.get(ck)!r} != expected {cv}.")
+    if "n_rows_processed" in split_manifest and int(split_manifest["n_rows_processed"]) != n_total:
+        raise ValueError(
+            f"Split manifest n_rows_processed={split_manifest['n_rows_processed']!r} != n_total={n_total}."
+        )
+
+    content_payload = {
+        "split_core": split_core,
+        "counts": expected_counts,
+        "raw_snapshot_sha256": str(split_manifest.get("raw_snapshot_sha256", "")),
+        "processed_snapshot_sha256": str(
+            split_manifest.get("processed_snapshot_sha256", split_manifest.get("snapshot_sha256", ""))
+        ),
+        "duplicate_policy": str(split_manifest.get("duplicate_policy", "")),
+    }
+    canonical_content = json.dumps(content_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    split_content_sha256 = hashlib.sha256(canonical_content.encode("utf-8")).hexdigest()
+    split_manifest_sha256 = _sha256_file(split_path) if split_path is not None else None
+    return {
+        "split_id": expected_split_id,
+        "split_manifest_sha256": split_manifest_sha256,
+        "split_content_sha256": split_content_sha256,
+        "counts": expected_counts,
+    }
+
+
+def validate_selection_artifact_payload(
+    sel_payload: Any,
+    *,
+    expected_run_id: str,
+    expected_experiment: str,
+    expected_dataset: str,
+    expected_condition: str,
+    expected_selector: str,
+    expected_selector_seed: int,
+    expected_d0: int,
+    expected_dn: int,
+    expected_k: int,
+) -> list[str]:
+    """Verify selected-feature JSON structure, bounds, ordering, diagnostics, and full RF ranking/tie-break (F4, F5)."""
+    errors: list[str] = []
+    if not isinstance(sel_payload, dict):
+        return ["Selection artifact root must be a JSON object."]
+
+    for field, exp in (
+        ("study_block", "a"),
+        ("run_id", expected_run_id),
+        ("experiment", expected_experiment),
+        ("dataset", expected_dataset),
+        ("condition", expected_condition),
+        ("selector", expected_selector),
+    ):
+        if sel_payload.get(field) != exp:
+            errors.append(f"{field}={sel_payload.get(field)!r} != {exp!r}")
+
+    for field, exp in (
+        ("selector_seed", expected_selector_seed),
+        ("d0", expected_d0),
+        ("dn", expected_dn),
+        ("k", expected_k),
+    ):
+        raw_v = sel_payload.get(field)
+        if not isinstance(raw_v, int) or isinstance(raw_v, bool) or raw_v != int(exp):
+            errors.append(f"{field}={raw_v!r} != {exp!r}")
+
+    n_total = int(expected_d0) + int(expected_dn)
+    indices = sel_payload.get("selected_indices")
+    if (
+        not isinstance(indices, list)
+        or not all(isinstance(i, int) and not isinstance(i, bool) for i in indices)
+        or len(indices) != int(expected_k)
+        or len(set(indices)) != len(indices)
+        or indices != sorted(indices)
+        or (indices and (indices[0] < 0 or indices[-1] >= n_total))
+    ):
+        errors.append("Invalid selected_indices (must be sorted unique in-bounds ints of exact cardinality k).")
+        return errors
+
+    expected_diag = compute_selection_diagnostics(indices, d0=int(expected_d0), dn=int(expected_dn))
+    stored_diag = sel_payload.get("diagnostics")
+    if not isinstance(stored_diag, dict):
+        errors.append("Missing or non-object diagnostics mapping.")
+    else:
+        for ik in ("selected_original_count", "selected_noise_count"):
+            if stored_diag.get(ik) != expected_diag[ik]:
+                errors.append(f"diagnostics[{ik!r}]={stored_diag.get(ik)!r} != {expected_diag[ik]!r}")
+        for fk in (
+            "original_retention",
+            "noise_rejection",
+            "expected_random_retention",
+            "expected_random_rejection",
+        ):
+            ev = expected_diag[fk]
+            sv = stored_diag.get(fk)
+            if ev is None:
+                if sv is not None:
+                    errors.append(f"diagnostics[{fk!r}]={sv!r} expected None")
+            elif not isinstance(sv, (int, float)) or isinstance(sv, bool) or not math.isfinite(float(sv)) or abs(float(sv) - float(ev)) > 1e-9:
+                errors.append(f"diagnostics[{fk!r}]={sv!r} != {ev!r}")
+
+    if expected_selector == "rf_filter":
+        ranking = sel_payload.get("rf_ranking_indices")
+        importances = sel_payload.get("rf_importances")
+        if (
+            not isinstance(ranking, list)
+            or not all(isinstance(i, int) and not isinstance(i, bool) for i in ranking)
+            or len(ranking) != n_total
+            or sorted(ranking) != list(range(n_total))
+        ):
+            errors.append("Invalid rf_ranking_indices (must be an exact full permutation of 0..d0+dn-1).")
+        elif (
+            not isinstance(importances, list)
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0 for v in importances)
+            or len(importances) != n_total
+        ):
+            errors.append("Invalid rf_importances (must contain n_total finite non-negative floats).")
+        else:
+            imp_arr = np.asarray(importances, dtype=np.float64)
+            idx_arr = np.arange(n_total, dtype=np.int64)
+            expected_ranking = np.lexsort((idx_arr, -imp_arr)).tolist()
+            if ranking != expected_ranking:
+                errors.append("rf_ranking_indices violates descending-importance + ascending-index tie-break.")
+            if sorted(ranking[: int(expected_k)]) != indices:
+                errors.append("selected_indices does not equal sorted Top-k prefix of rf_ranking_indices.")
+
+    return errors
+
+
 def collect_block_a_dependency_fingerprints(
     cfg: dict[str, Any],
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Collect post-D6 snapshot/split/core/selected-model dependency fingerprints for Block A (EA1, EV1.5)."""
+    """Collect strict post-D6 snapshot/split/preflight/core/selected-model dependency fingerprints (F1, F2)."""
     if cfg.get("study") != "extended" or cfg.get("study_block") != "a":
         raise ValueError(f"Expected Block A config, got study_block={cfg.get('study_block')!r}.")
 
@@ -710,12 +959,31 @@ def collect_block_a_dependency_fingerprints(
     output_root = str(cfg["paths"]["output_root"])
     manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root, repo_root=root)
 
+    core_ref = cfg["core_reference"]
+    expected_core_sha = str(core_ref["expected_core_config_sha256"])
+    core_cfg_path = root / str(core_ref["core_config_path"])
+    if not core_cfg_path.exists():
+        raise FileNotFoundError(f"Immutable core config not found (fail-closed): {core_cfg_path}")
+    with core_cfg_path.open("r", encoding="utf-8") as f:
+        core_cfg = yaml.safe_load(f)
+    if not isinstance(core_cfg, dict):
+        raise ValueError(f"Invalid YAML root in immutable core config: {core_cfg_path}")
+    actual_core_sha = compute_config_sha256(core_cfg)
+    if actual_core_sha != expected_core_sha:
+        raise ValueError(
+            f"Immutable core config SHA-256 mismatch: expected={expected_core_sha}, actual={actual_core_sha}."
+        )
+
     selected = cfg.get("models", {}).get("selected", {})
     mlp_train_cfg = cfg["models"]["mlp_training"]
     selected_hashes: dict[str, dict[str, str]] = {}
     dataset_snapshots: dict[str, str] = {}
     raw_snapshots: dict[str, str] = {}
     split_ids: dict[str, str] = {}
+    split_manifest_sha256: dict[str, str] = {}
+    split_content_sha256: dict[str, str] = {}
+    split_counts: dict[str, dict[str, int]] = {}
+    n_features: dict[str, int] = {}
     duplicate_policies: dict[str, str] = {}
 
     for ds, ds_cfg in cfg.get("datasets", {}).items():
@@ -739,30 +1007,45 @@ def collect_block_a_dependency_fingerprints(
         if not split_path.exists():
             raise FileNotFoundError(f"Missing Block A split manifest for {ds!r}: {split_path}")
         sp = json.loads(split_path.read_text(encoding="utf-8"))
-        dataset_snapshots[ds] = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
-        raw_snapshots[ds] = str(sp.get("raw_snapshot_sha256", ""))
-        split_ids[ds] = str(sp["split_id"])
-        duplicate_policies[ds] = str(sp.get("duplicate_policy", ds_cfg.get("duplicate_policy", "")))
+        sp_check = verify_split_manifest_integrity(sp, split_path=split_path)
 
-    core_ref = cfg["core_reference"]
-    expected_core_sha = str(core_ref["expected_core_config_sha256"])
-    core_cfg_path = root / str(core_ref["core_config_path"])
-    if core_cfg_path.exists():
-        with core_cfg_path.open("r", encoding="utf-8") as f:
-            core_cfg = yaml.safe_load(f)
-        actual_core_sha = compute_config_sha256(core_cfg)
-        if actual_core_sha != expected_core_sha:
+        preflight_path = manifests_dir / f"preflight_{ds}.json"
+        if not preflight_path.exists():
+            raise FileNotFoundError(f"Missing Block A preflight manifest for {ds!r}: {preflight_path}")
+        pf = json.loads(preflight_path.read_text(encoding="utf-8"))
+
+        proc_sha = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256", "")))
+        raw_sha = str(sp.get("raw_snapshot_sha256", ""))
+        if not proc_sha or not raw_sha:
+            raise ValueError(f"Split manifest for {ds!r} missing raw or processed snapshot SHA-256.")
+        if pf.get("processed_snapshot_sha256") != proc_sha or pf.get("raw_snapshot_sha256") != raw_sha:
+            raise ValueError(f"Preflight vs split snapshot SHA-256 mismatch for {ds!r}.")
+        if (pf.get("splits") or {}).get("split_id") != sp_check["split_id"]:
+            raise ValueError(f"Preflight vs split canonical split_id mismatch for {ds!r}.")
+        dup_pol = str(sp.get("duplicate_policy", ""))
+        if dup_pol != str(ds_cfg.get("duplicate_policy", "")):
             raise ValueError(
-                f"Immutable core config SHA-256 mismatch: expected={expected_core_sha}, actual={actual_core_sha}."
+                f"Duplicate policy mismatch for {ds!r}: split={dup_pol!r} vs config={ds_cfg.get('duplicate_policy')!r}."
             )
-    else:
-        actual_core_sha = expected_core_sha
+
+        dataset_snapshots[ds] = proc_sha
+        raw_snapshots[ds] = raw_sha
+        split_ids[ds] = str(sp_check["split_id"])
+        split_manifest_sha256[ds] = str(sp_check["split_manifest_sha256"])
+        split_content_sha256[ds] = str(sp_check["split_content_sha256"])
+        split_counts[ds] = dict(sp_check["counts"])
+        n_features[ds] = int(pf["n_features"])
+        duplicate_policies[ds] = dup_pol
 
     return {
         "core_config_sha256": actual_core_sha,
         "dataset_snapshots": dataset_snapshots,
         "raw_snapshots": raw_snapshots,
         "split_ids": split_ids,
+        "split_manifest_sha256": split_manifest_sha256,
+        "split_content_sha256": split_content_sha256,
+        "split_counts": split_counts,
+        "n_features": n_features,
         "duplicate_policies": duplicate_policies,
         "selected_model_config_hashes": selected_hashes,
     }

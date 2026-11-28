@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
+import time
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,7 +34,10 @@ from src.ext_config import (
     compute_ext_scientific_cell_key,
     compute_ext_tuning_identity_key,
     resolve_safe_extension_path,
+    to_repo_relative_posix,
     validate_extension_freeze_manifest,
+    validate_selection_artifact_payload,
+    verify_split_manifest_integrity,
 )
 from src.feature_selection import (
     apply_selected_features,
@@ -42,6 +49,7 @@ from src.metrics import compute_selection_diagnostics
 from src.models import evaluate_model, train_mlp, train_xgboost
 from src.noise import (
     compute_actual_noise_ratio,
+    compute_dn,
     generate_split_noise_pool,
     inject_noise_split,
     inject_training_bundle_noise,
@@ -49,6 +57,7 @@ from src.noise import (
 from src.preprocessing import preprocess_training_bundle, transform_features
 from src.runner import _lookup_candidate, enumerate_unique_cells, select_best_tuning_candidate
 from src.storage import (
+    CANONICAL_CSV_COLUMNS,
     find_completed_execution,
     next_attempt_id,
     write_csv_atomic,
@@ -493,7 +502,7 @@ def run_block_a_pilot(
                     "diagnostics": diag,
                 },
             )
-            selected_features_path = str(sel_json_path)
+            selected_features_path = to_repo_relative_posix(sel_json_path, repo_root=repo_root)
         elif model_id == "random_selection":
             selector_seed = derive_selector_seed(
                 dataset_name, repeat_seed, "E2", condition, "random_selection", scheme_version=scheme
@@ -524,7 +533,7 @@ def run_block_a_pilot(
                     "diagnostics": diag,
                 },
             )
-            selected_features_path = str(sel_json_path)
+            selected_features_path = to_repo_relative_posix(sel_json_path, repo_root=repo_root)
         else:
             X_tr_model = noisy.X_train
             X_va_model = noisy.X_val
@@ -691,9 +700,10 @@ def _resolve_block_a_selected_configs(
 def _load_block_a_final_dataset_context(
     dataset_name: str,
     cfg: dict[str, Any],
+    expected_deps: dict[str, Any] | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Load preprocessed TrainingBundle and train-transformed HoldoutBundle strictly for authorized Block A final runs."""
+    """Load preprocessed TrainingBundle and train-transformed HoldoutBundle with full F1 snapshot/split checks."""
     output_root = _assert_block_a(cfg)
     ds_cfg = cfg["datasets"][dataset_name]
     openml_id = int(ds_cfg["openml_id"])
@@ -708,14 +718,43 @@ def _load_block_a_final_dataset_context(
         raise ValueError(f"Dataset {dataset_name!r} still has duplicate_policy='pending_preflight'.")
     sentinel_val = float(ds_cfg.get("sentinel_value", -999.0))
 
+    split_manifest = json.loads(split_path.read_text(encoding="utf-8"))
+    sp_check = verify_split_manifest_integrity(split_manifest, split_path=split_path)
+    if expected_deps is not None:
+        if sp_check["split_id"] != expected_deps["split_ids"][dataset_name]:
+            raise ValueError(f"Frozen split_id mismatch for {dataset_name!r}.")
+        if sp_check["split_manifest_sha256"] != expected_deps["split_manifest_sha256"][dataset_name]:
+            raise ValueError(f"Split manifest SHA-256 changed after freeze for {dataset_name!r}.")
+        if sp_check["split_content_sha256"] != expected_deps["split_content_sha256"][dataset_name]:
+            raise ValueError(f"Split canonical content SHA-256 changed after freeze for {dataset_name!r}.")
+
     X_df, y_series, openml_meta = fetch_openml_dataset(openml_id=openml_id, cache_dir=cache_dir)
     raw_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_df, y_series)
     X_proc, y_proc, dedup_info = apply_duplicate_policy(X_df, y_series, dup_policy, sentinel_value=sentinel_val)
     processed_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_proc, y_proc)
 
-    split_manifest = json.loads(split_path.read_text(encoding="utf-8"))
-    if split_manifest.get("processed_snapshot_sha256", split_manifest.get("snapshot_sha256")) != processed_snapshot_sha256:
-        raise ValueError(f"Split manifest snapshot mismatch for {dataset_name!r}.")
+    if str(split_manifest.get("raw_snapshot_sha256", "")) != raw_snapshot_sha256:
+        raise ValueError(f"Actual raw_snapshot_sha256 mismatch against split manifest for {dataset_name!r}.")
+    if str(split_manifest.get("processed_snapshot_sha256", split_manifest.get("snapshot_sha256", ""))) != processed_snapshot_sha256:
+        raise ValueError(f"Actual processed_snapshot_sha256 mismatch against split manifest for {dataset_name!r}.")
+
+    expected_kept_ids = sorted(
+        split_manifest["train_full_original_row_ids"]
+        + split_manifest["val_original_row_ids"]
+        + split_manifest["test_original_row_ids"]
+    )
+    if dedup_info["kept_original_row_ids"] != expected_kept_ids:
+        raise ValueError(f"Ordered kept_original_row_ids mismatch against split manifest for {dataset_name!r}.")
+
+    if expected_deps is not None:
+        if raw_snapshot_sha256 != expected_deps["raw_snapshots"][dataset_name]:
+            raise ValueError(f"Actual raw_snapshot_sha256 mismatch against frozen dependency for {dataset_name!r}.")
+        if processed_snapshot_sha256 != expected_deps["dataset_snapshots"][dataset_name]:
+            raise ValueError(f"Actual processed_snapshot_sha256 mismatch against frozen dependency for {dataset_name!r}.")
+        if int(X_proc.shape[1]) != int(expected_deps["n_features"][dataset_name]):
+            raise ValueError(
+                f"Feature count mismatch for {dataset_name!r}: actual={X_proc.shape[1]} != frozen={expected_deps['n_features'][dataset_name]}."
+            )
 
     bundle = build_training_bundle(dataset_name, openml_id, X_proc, y_proc, split_manifest, cfg)
     holdout = build_holdout_bundle(dataset_name, openml_id, X_proc, y_proc, split_manifest, cfg)
@@ -748,23 +787,187 @@ def _load_block_a_final_dataset_context(
     }
 
 
+def _parse_finite_unit(val: str | None) -> float | None:
+    if val is None or val == "" or val == "NA":
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or not (0.0 <= f <= 1.0):
+        return None
+    return f
+
+
+def find_valid_block_a_completed_execution(
+    raw_dir: Path,
+    output_root: str,
+    *,
+    execution_key: str,
+    scientific_cell_key: str,
+    config_id: str,
+    git_commit: str,
+    environment_id: str,
+    dataset_snapshot_id: str,
+    parent_split_id: str,
+    expected_candidate_id: str,
+    expected_eff_hash: str,
+    expected_freeze_cfg_sha256: str,
+    expected_exp: str,
+    expected_ds: str,
+    expected_cond: str,
+    expected_model: str,
+    expected_rep_seed: int,
+    expected_d0: int,
+    expected_dn: int,
+    expected_k: int,
+    expected_n_train: int,
+    expected_model_seed: int,
+    expected_selector_seed: int | None,
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Extension-specific strict resume validator checking CSV, sidecar, provenance, and selection JSON (F5)."""
+    if not raw_dir.exists():
+        return None
+    for meta_path in sorted(raw_dir.glob("*.meta.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        if (
+            meta.get("study") != "extended"
+            or meta.get("study_block") != "a"
+            or meta.get("phase") != "final"
+            or meta.get("status") != "success"
+            or meta.get("execution_key") != execution_key
+            or meta.get("scientific_cell_key") != scientific_cell_key
+            or meta.get("dataset_snapshot_id") != dataset_snapshot_id
+            or meta.get("parent_split_id") != parent_split_id
+            or meta.get("candidate_id") != expected_candidate_id
+            or meta.get("effective_model_config_hash") != expected_eff_hash
+            or meta.get("freeze_manifest_config_sha256") != expected_freeze_cfg_sha256
+        ):
+            continue
+
+        csv_path = meta_path.with_name(meta_path.name[: -len(".meta.json")] + ".csv")
+        if not csv_path.exists():
+            continue
+        try:
+            with csv_path.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+        except Exception:
+            continue
+        if len(rows) != 1:
+            continue
+        rec = rows[0]
+        if tuple(rec.keys()) != CANONICAL_CSV_COLUMNS:
+            continue
+        if (
+            rec.get("status") != "success"
+            or rec.get("run_id") != csv_path.stem
+            or rec.get("experiment") != expected_exp
+            or rec.get("dataset") != expected_ds
+            or rec.get("condition") != expected_cond
+            or rec.get("model") != expected_model
+            or rec.get("config_id") != config_id
+            or rec.get("git_commit") != git_commit
+            or rec.get("environment_id") != environment_id
+        ):
+            continue
+        try:
+            if (
+                int(float(rec["repeat_seed"])) != int(expected_rep_seed)
+                or int(float(rec["n_original_features"])) != int(expected_d0)
+                or int(float(rec["n_noise_features"])) != int(expected_dn)
+                or int(float(rec["n_selected_features"])) != int(expected_k)
+                or int(float(rec["n_train"])) != int(expected_n_train)
+                or int(float(rec["model_seed"])) != int(expected_model_seed)
+            ):
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        if any(
+            _parse_finite_unit(rec.get(mcol)) is None
+            for mcol in ("val_accuracy", "val_macro_f1", "test_accuracy", "test_macro_f1")
+        ):
+            continue
+        if rec.get("test_roc_auc") not in (None, "", "NA") and _parse_finite_unit(rec.get("test_roc_auc")) is None:
+            continue
+
+        if expected_model in ("rf_filter", "random_selection"):
+            try:
+                if int(float(str(rec.get("selector_seed")))) != int(expected_selector_seed):  # type: ignore[arg-type]
+                    continue
+            except (TypeError, ValueError):
+                continue
+            sel_rel = meta.get("selected_features_path")
+            if not isinstance(sel_rel, str) or not sel_rel.strip():
+                continue
+            if sel_rel.startswith(("/", "\\", "~")) or ":" in sel_rel or Path(sel_rel).is_absolute():
+                continue
+            try:
+                sel_abs = resolve_safe_extension_path(sel_rel, output_root, repo_root=repo_root)
+            except ValueError:
+                continue
+            if not sel_abs.exists():
+                continue
+            try:
+                sel_payload = json.loads(sel_abs.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            sel_errors = validate_selection_artifact_payload(
+                sel_payload,
+                expected_run_id=rec["run_id"],
+                expected_experiment=expected_exp,
+                expected_dataset=expected_ds,
+                expected_condition=expected_cond,
+                expected_selector=expected_model,
+                expected_selector_seed=int(expected_selector_seed),  # type: ignore[arg-type]
+                expected_d0=int(expected_d0),
+                expected_dn=int(expected_dn),
+                expected_k=int(expected_k),
+            )
+            if sel_errors:
+                continue
+        else:
+            if meta.get("selected_features_path") is not None:
+                continue
+
+        return csv_path
+    return None
+
+
+def _sanitize_slug(text: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in text.strip())
+    return cleaned or "default"
+
+
 def run_block_a_final(
     cfg: dict[str, Any],
     freeze_manifest_path: Path,
     device: str,
     dataset: str | None = None,
     seed: int | None = None,
+    seeds: list[int] | None = None,
     run_all: bool = False,
     resume: bool = False,
     validation_mode: str = "live",
+    batch_id: str | None = None,
+    batch_auth_ref: str | None = None,
     dataset_context_loader_fn: Callable[..., dict[str, Any]] | None = None,
     rf_selector_fn: Callable[..., Any] = select_rf_features,
     repo_root: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Execute authorized Block A final evaluation under fail-closed live block freeze validation."""
+) -> dict[str, Any]:
+    """Execute authorized Block A final batch under fail-closed live freeze validation, returning batch summary (F1-F6)."""
+    t0 = time.perf_counter()
     output_root = _assert_block_a(cfg)
     if validation_mode != "live":
         raise ValueError("Historical manifest verification cannot authorize final execution; mode='live' is mandatory.")
+    if seed is not None and seeds is not None:
+        raise ValueError("Specify either 'seed' or 'seeds', not both.")
 
     manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root, repo_root=repo_root)
     raw_dir = resolve_safe_extension_path(cfg["paths"]["raw_dir"], output_root, repo_root=repo_root)
@@ -773,10 +976,11 @@ def run_block_a_final(
         output_root,
         repo_root=repo_root,
     )
+    logs_dir = resolve_safe_extension_path(cfg["paths"]["logs_dir"], output_root, repo_root=repo_root)
     resolve_safe_extension_path(cfg["paths"]["data_cache"], "data/cache", repo_root=repo_root)
 
-    if not run_all and dataset is None and seed is None:
-        raise ValueError("--final requires --all, --seed, or both --dataset and --seed.")
+    if not run_all and dataset is None and seed is None and seeds is None:
+        raise ValueError("--final requires --all, --seed/--seeds, or --dataset with --seed/--seeds.")
     if not freeze_manifest_path.exists():
         raise FileNotFoundError(f"Extension freeze manifest not found: {freeze_manifest_path}")
     try:
@@ -794,7 +998,12 @@ def run_block_a_final(
     if not isinstance(manifest_scope, dict):
         raise ValueError("Extension freeze manifest 'scope' must be a mapping.")
     req_datasets = [str(dataset)] if dataset is not None else [str(d) for d in manifest_scope.get("datasets", [])]
-    req_seeds = [int(seed)] if seed is not None else [int(s) for s in manifest_scope.get("repeat_seeds", [])]
+    if seed is not None:
+        req_seeds = [int(seed)]
+    elif seeds is not None:
+        req_seeds = [int(s) for s in seeds]
+    else:
+        req_seeds = [int(s) for s in manifest_scope.get("repeat_seeds", [])]
     if not req_datasets or not req_seeds:
         raise ValueError("Requested datasets and repeat_seeds cannot be empty for Block A final execution.")
 
@@ -829,14 +1038,20 @@ def run_block_a_final(
     zero_div = float(eval_cfg["macro_f1_zero_division"])
     threshold = float(mlp_train_cfg["threshold"])
     e1_ratio = float(cfg["selection"]["e1_keep_ratio"])
+    manifest_deps = manifest["dependency_fingerprints"]
 
     loader = dataset_context_loader_fn or (
-        lambda ds_name, c: _load_block_a_final_dataset_context(ds_name, c, repo_root=repo_root)
+        lambda ds_name, c: _load_block_a_final_dataset_context(
+            ds_name, c, expected_deps=manifest_deps, repo_root=repo_root
+        )
     )
     cells = enumerate_unique_cells(req_datasets, req_seeds)
     ds_contexts: dict[str, dict[str, Any]] = {}
     pool_cache: dict[tuple[str, int], dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
+    successful_new_runs = 0
+    valid_resumed_runs = 0
+    failed_cells: list[dict[str, Any]] = []
 
     for cell in cells:
         ds = cell["dataset"]
@@ -846,7 +1061,21 @@ def run_block_a_final(
         model_id = cell["model"]
 
         if ds not in ds_contexts:
-            ds_contexts[ds] = loader(ds, cfg)
+            ctx_candidate = loader(ds, cfg)
+            ctx_prov = ctx_candidate.get("provenance", {})
+            ctx_bundle = ctx_candidate["tx_bundle"]
+            if ctx_prov.get("raw_snapshot_sha256") != manifest_deps["raw_snapshots"][ds]:
+                raise ValueError(f"Loaded raw_snapshot_sha256 mismatch vs freeze manifest for {ds!r}.")
+            if ctx_prov.get("processed_snapshot_sha256") != manifest_deps["dataset_snapshots"][ds]:
+                raise ValueError(f"Loaded processed_snapshot_sha256 mismatch vs freeze manifest for {ds!r}.")
+            if ctx_bundle.split_id != manifest_deps["split_ids"][ds]:
+                raise ValueError(f"Loaded split_id mismatch vs freeze manifest for {ds!r}.")
+            if ctx_bundle.d0 != int(manifest_deps["n_features"][ds]):
+                raise ValueError(f"Loaded feature count mismatch vs freeze manifest for {ds!r}.")
+            if ctx_bundle.n_train_used != int(manifest_deps["split_counts"][ds]["n_train_used"]):
+                raise ValueError(f"Loaded n_train_used mismatch vs freeze manifest for {ds!r}.")
+            ds_contexts[ds] = ctx_candidate
+
         ctx = ds_contexts[ds]
         tx_bundle = ctx["tx_bundle"]
 
@@ -861,27 +1090,10 @@ def run_block_a_final(
         pools = pool_cache[(ds, rep_seed)]
         n_seeds = pools["seeds"]
 
-        dn_expected = compute_actual_noise_ratio(tx_bundle.d0, 0)
-        del dn_expected
-        noisy = inject_training_bundle_noise(
-            tx_bundle,
-            condition=cond,
-            noise_seeds={"train": n_seeds["train"], "val": n_seeds["val"]},
-            train_pool=pools["train"],
-            val_pool=pools["val"],
-        )
-        X_test_noisy, dn_test, fp_test = inject_noise_split(
-            ctx["X_test_tx"],
-            d0=tx_bundle.d0,
-            condition=cond,
-            noise_seed=n_seeds["test"],
-            noise_pool=pools["test"],
-        )
-        assert dn_test == noisy.dn
-
+        dn_expected = compute_dn(tx_bundle.d0, cond)
         selector_name = model_id if model_id in ("rf_filter", "random_selection") else "none"
-        k_eff = compute_k(exp, noisy.d0, e1_ratio) if selector_name != "none" else (noisy.d0 + noisy.dn)
-        ds_snapshot = str(manifest["dependency_fingerprints"]["dataset_snapshots"][ds])
+        k_eff = compute_k(exp, tx_bundle.d0, e1_ratio) if selector_name != "none" else (tx_bundle.d0 + dn_expected)
+        ds_snapshot = str(manifest_deps["dataset_snapshots"][ds])
         cell_key = compute_ext_scientific_cell_key(
             study_block="a",
             dataset=ds,
@@ -891,7 +1103,7 @@ def run_block_a_final(
             n_train=tx_bundle.n_train_used,
             experiment=exp,
             condition=cond,
-            actual_dn=noisy.dn,
+            actual_dn=dn_expected,
             model=model_id,
             selector=selector_name,
             k_effective=k_eff,
@@ -909,24 +1121,6 @@ def run_block_a_final(
             cpu_threads=cpu_threads,
         )
 
-        if resume:
-            done_csv = find_completed_execution(raw_dir, exec_key, required_phase="final")
-            if done_csv is not None:
-                results.append({
-                    "run_id": done_csv.stem,
-                    "status": "skipped_resume",
-                    "execution_key": exec_key,
-                    "scientific_cell_key": cell_key,
-                })
-                continue
-
-        stem_prefix = f"extA_{ds}_{exp}_{model_id}_{cond}_seed{rep_seed}__{exec_key}"
-        attempt = next_attempt_id(raw_dir, stem_prefix)
-        run_id = f"{stem_prefix}__a{attempt:02d}"
-        csv_path = raw_dir / f"{run_id}.csv"
-        sidecar_path = raw_dir / f"{run_id}.meta.json"
-        error_path = raw_dir / f"{run_id}.error.txt"
-
         xgb_cfg, mlp_arch_cfg = _resolve_block_a_selected_configs(cfg, ds)
         if model_id == "xgboost":
             candidate_id = str(xgb_cfg["candidate_id"])
@@ -936,7 +1130,72 @@ def run_block_a_final(
             eff_hash = compute_effective_model_config_hash("mlp", mlp_arch_cfg, mlp_train_cfg)
 
         model_seed = derive_model_seed(ds, rep_seed, model_id, scheme_version=scheme)
-        selector_seed: int | None = None
+        selector_seed: int | None = (
+            derive_selector_seed(ds, rep_seed, exp, cond, model_id, scheme_version=scheme)
+            if selector_name != "none"
+            else None
+        )
+
+        if resume:
+            done_csv = find_valid_block_a_completed_execution(
+                raw_dir,
+                output_root,
+                execution_key=exec_key,
+                scientific_cell_key=cell_key,
+                config_id=config_id,
+                git_commit=str(env_meta["git_commit"]),
+                environment_id=str(env_meta["environment_id"]),
+                dataset_snapshot_id=ds_snapshot,
+                parent_split_id=tx_bundle.split_id,
+                expected_candidate_id=candidate_id,
+                expected_eff_hash=eff_hash,
+                expected_freeze_cfg_sha256=str(manifest["config_sha256"]),
+                expected_exp=exp,
+                expected_ds=ds,
+                expected_cond=cond,
+                expected_model=model_id,
+                expected_rep_seed=rep_seed,
+                expected_d0=tx_bundle.d0,
+                expected_dn=dn_expected,
+                expected_k=k_eff,
+                expected_n_train=tx_bundle.n_train_used,
+                expected_model_seed=model_seed,
+                expected_selector_seed=selector_seed,
+                repo_root=repo_root,
+            )
+            if done_csv is not None:
+                valid_resumed_runs += 1
+                results.append({
+                    "run_id": done_csv.stem,
+                    "status": "skipped_resume",
+                    "execution_key": exec_key,
+                    "scientific_cell_key": cell_key,
+                })
+                continue
+
+        noisy = inject_training_bundle_noise(
+            tx_bundle,
+            condition=cond,
+            noise_seeds={"train": n_seeds["train"], "val": n_seeds["val"]},
+            train_pool=pools["train"],
+            val_pool=pools["val"],
+        )
+        X_test_noisy, dn_test, fp_test = inject_noise_split(
+            ctx["X_test_tx"],
+            d0=tx_bundle.d0,
+            condition=cond,
+            noise_seed=n_seeds["test"],
+            noise_pool=pools["test"],
+        )
+        assert dn_test == noisy.dn == dn_expected
+
+        stem_prefix = f"extA_{ds}_{exp}_{model_id}_{cond}_seed{rep_seed}__{exec_key}"
+        attempt = next_attempt_id(raw_dir, stem_prefix)
+        run_id = f"{stem_prefix}__a{attempt:02d}"
+        csv_path = raw_dir / f"{run_id}.csv"
+        sidecar_path = raw_dir / f"{run_id}.meta.json"
+        error_path = raw_dir / f"{run_id}.error.txt"
+
         selector_time = 0.0
         selected_features_path: str | None = None
         selected_indices = tuple(range(noisy.X_train.shape[1]))
@@ -983,7 +1242,7 @@ def run_block_a_final(
 
         try:
             if model_id == "rf_filter":
-                selector_seed = derive_selector_seed(ds, rep_seed, exp, cond, "rf_filter", scheme_version=scheme)
+                assert selector_seed is not None
                 sel_res = rf_selector_fn(noisy.X_train, noisy.y_train, k=k_eff, rf_config=rf_cfg, seed=selector_seed)
                 selector_time = sel_res.selector_time
                 selected_indices = sel_res.selected_indices
@@ -1012,9 +1271,9 @@ def run_block_a_final(
                     "selector_time": selector_time,
                     "diagnostics": diag,
                 })
-                selected_features_path = str(sel_json)
+                selected_features_path = to_repo_relative_posix(sel_json, repo_root=repo_root)
             elif model_id == "random_selection":
-                selector_seed = derive_selector_seed(ds, rep_seed, exp, cond, "random_selection", scheme_version=scheme)
+                assert selector_seed is not None
                 sel_res = select_random_features(noisy.X_train.shape[1], k=k_eff, seed=selector_seed)
                 selector_time = sel_res.selector_time
                 selected_indices = sel_res.selected_indices
@@ -1041,7 +1300,7 @@ def run_block_a_final(
                     "selector_time": selector_time,
                     "diagnostics": diag,
                 })
-                selected_features_path = str(sel_json)
+                selected_features_path = to_repo_relative_posix(sel_json, repo_root=repo_root)
             else:
                 X_tr_m = noisy.X_train
                 X_va_m = noisy.X_val
@@ -1130,8 +1389,9 @@ def run_block_a_final(
                 "freeze_manifest_git_commit": manifest["git_commit"],
             }
             write_run_record_atomic(csv_path, sidecar_path, row, sidecar_meta, phase="final")
+            successful_new_runs += 1
             results.append(row)
-        except Exception:
+        except Exception as exc:
             tb = traceback.format_exc()
             sidecar_meta = {
                 "study": "extended",
@@ -1149,6 +1409,56 @@ def run_block_a_final(
                 "selected_features_path": selected_features_path,
             }
             write_failed_run_atomic(csv_path, sidecar_path, error_path, base_row, sidecar_meta, tb, phase="final")
+            failed_cells.append({
+                "run_id": run_id,
+                "experiment": exp,
+                "dataset": ds,
+                "condition": cond,
+                "model": model_id,
+                "repeat_seed": rep_seed,
+                "error": str(exc),
+            })
             results.append({**base_row, "status": "failed"})
 
-    return results
+    elapsed = time.perf_counter() - t0
+    expected_cells = len(cells)
+    batch_complete = len(failed_cells) == 0 and (successful_new_runs + valid_resumed_runs) == expected_cells
+    resolved_batch_id = batch_id or ("all_approved" if run_all else f"ds_{'_'.join(req_datasets)}_seeds_{'_'.join(map(str, req_seeds))}")
+    batch_auth_payload = {
+        "batch_id": resolved_batch_id,
+        "batch_auth_ref": batch_auth_ref or "unspecified_operational_batch",
+        "requested_datasets": req_datasets,
+        "requested_seeds": req_seeds,
+        "run_all": bool(run_all),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "authorization_contract_note": (
+            "Operational authorization contract: freeze manifest fixes the full approved scientific scope, "
+            "while batch parameters restrict the executed subset recorded in this gitignored log without modifying frozen HEAD. "
+            "Not a cryptographic authentication framework."
+        ),
+    }
+    summary = {
+        "study": "extended",
+        "study_block": "a",
+        "config_id": config_id,
+        "git_commit": str(env_meta["git_commit"]),
+        "environment_id": str(env_meta["environment_id"]),
+        "frozen_scientific_scope": manifest["scope"],
+        "authorized_execution_batch": batch_auth_payload,
+        "expected_cells": expected_cells,
+        "successful_new_runs": successful_new_runs,
+        "valid_resumed_runs": valid_resumed_runs,
+        "failed_or_incomplete_cells": len(failed_cells),
+        "failed_cell_details": failed_cells,
+        "batch_complete": batch_complete,
+        "wall_clock_seconds": round(elapsed, 6),
+    }
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    batch_log_path = logs_dir / f"batch_exec_extA_{_sanitize_slug(resolved_batch_id)}_{stamp}.json"
+    write_json_atomic(batch_log_path, summary)
+    return {
+        "batch_complete": batch_complete,
+        "summary": summary,
+        "batch_log_path": to_repo_relative_posix(batch_log_path, repo_root=repo_root),
+        "results": results,
+    }

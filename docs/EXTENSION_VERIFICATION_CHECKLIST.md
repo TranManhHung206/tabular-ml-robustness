@@ -41,3 +41,14 @@ Milestone / status / requirement IDs / files & diff / commands and exact outcome
 - B: +72 predictors, +12 RF, 24 new internal aliases, 48 core logical references; 144 E3 logical rows.
 - C: +36 predictors, +0 RF if reuse verified (up to +9 with approved refit), 18 core selector references = 54 budget rows; 9 unpruned MLP reference rows separately.
 - Total actual unique final predictor fits across all blocks = 348 if reuse succeeds (144+96+72+36). Actual RF fits = 72 if all rankings reused; tuning = max 50 across core and A. Do not sum logical views to claim more independent observations. Report actual new selector files, fit counts, references and attempts separately.
+
+## X2b.1-R Review Remediation Gates (F1–F6, Extension-Only)
+
+| Finding | Gate | Required evidence |
+|---|---|---|
+| **F1** | Frozen split & dataset integrity | `split_manifest_sha256`, `split_content_sha256`, canonical `split_id`, ordered disjoint row IDs/indices, plus actual raw & processed snapshot hashes verified against frozen dependencies before holdout evaluation. Negative tests cover index tampering with unchanged `split_id`, raw change with unchanged processed snapshot, and post-freeze split mutation. |
+| **F2** | Fail-closed missing Core dependency | `collect_block_a_dependency_fingerprints` fails closed (`FileNotFoundError`) when `configs/experiment.yaml` is missing; zero fallback to expected hash. |
+| **F3** | Batch authorization contract | Freeze manifest preserves full scientific scope (`96` cells); batch authorization (`--seed`/`--seeds`/`--batch-id`/`--batch-auth-ref`) restricts executed subset (`Batch 1 = seed 42` only) and is persisted to gitignored execution batch logs; operational-only contract limitation documented. |
+| **F4** | Strict final artifact audit | Analyzer enforces exact cell membership, keys, `effective_model_config_hash`, metric/diagnostic/RF full ranking permutation + lexsort tie-break + Top-k consistency, shared MLP family seeds, shared noise fingerprints, and duplicate/conflict quarantine; distinguishes `PARTIAL_BATCH_VALID` from `FULL_MATRIX_PASS`. |
+| **F5** | Portable references & strict resume | New selection JSON references stored as repository-relative POSIX paths inside block output root (no absolute host paths); extension resume validator verifies CSV/sidecar/provenance and full selection JSON validity before skipping. |
+| **F6** | Batch completion & CLI exit status | Failed cells persist failed attempt records while continuing remaining cells; batch execution summary reports expected, new success, valid resumed, failed/incomplete, and wall-clock runtime; CLI exits non-zero when batch is incomplete. |
