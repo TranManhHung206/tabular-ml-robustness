@@ -1,6 +1,6 @@
 study: "extended"
 study_block: "e4"
-frozen: false
+frozen: true
 protocol_version: "1.0"
 seed_scheme_version: "v1"
 
@@ -129,4 +129,5 @@ paths:
 execution:
   default_device: "cpu"
   cpu_threads: 4
-  approved_environments: []
+  approved_environments:
+    - "env_f058bef6e78e"
