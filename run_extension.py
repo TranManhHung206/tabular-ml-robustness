@@ -15,6 +15,7 @@ from src.data import fetch_openml_dataset, inspect_dataset
 from src.ext_config import (
     build_block_a_artifact_inventory,
     build_block_a_freeze_scope,
+    build_block_e4_artifact_inventory,
     build_block_e4_freeze_scope,
     build_core_artifact_inventory,
     collect_block_a_dependency_fingerprints,
@@ -23,6 +24,7 @@ from src.ext_config import (
     resolve_safe_extension_path,
     summarize_extension_block_matrix,
     verify_block_a_artifact_inventory,
+    verify_block_e4_artifact_inventory,
     verify_core_artifact_inventory,
 )
 from src.ext_e4 import (
@@ -143,6 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument("--verify-core-inventory", action="store_true", help="Verify core artifacts against saved SHA-256 baseline.")
     mode_group.add_argument("--block-a-inventory", action="store_true", help="Build immutable SHA-256 inventory of Block A artifacts.")
     mode_group.add_argument("--verify-block-a-inventory", action="store_true", help="Verify Block A artifacts against saved SHA-256 baseline.")
+    mode_group.add_argument("--block-e4-inventory", action="store_true", help="Build immutable SHA-256 inventory of Block E4 artifacts.")
+    mode_group.add_argument("--verify-block-e4-inventory", action="store_true", help="Verify Block E4 artifacts against saved SHA-256 baseline.")
     mode_group.add_argument("--audit-sources", action="store_true", help="Run EV4.1 read-only Core source equivalence audit (E4).")
     mode_group.add_argument("--preview-freeze-proposal", action="store_true", help="Write non-authoritative proposed freeze preview (frozen=false).")
     mode_group.add_argument("--tune", action="store_true", help="Run Block A validation-only tuning (pending X2 authorization).")
@@ -217,6 +221,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_block_a_artifact_inventory(base_path, external_backup_path=ext_backup)
             if ext_backup is not None
             else verify_block_a_artifact_inventory(base_path)
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 2
+
+    if args.block_e4_inventory:
+        target_out = args.out or "results/extended/logs/block_e4_artifact_inventory.json"
+        out_path = resolve_safe_extension_path(target_out, "results/extended")
+        inv = (
+            build_block_e4_artifact_inventory(external_backup_path=ext_backup)
+            if ext_backup is not None
+            else build_block_e4_artifact_inventory()
+        )
+        write_json_atomic(out_path, inv)
+        print(json.dumps({"status": "WROTE", "out": str(out_path), "block_e4_file_count": inv["block_e4_file_count"], "external_backup": inv["external_backup"]}, indent=2))
+        return 0
+
+    if args.verify_block_e4_inventory:
+        base_rel = args.baseline if args.baseline != "results/extended/logs/core_inventory_baseline.json" else "results/extended/logs/block_e4_artifact_inventory.json"
+        base_path = resolve_safe_extension_path(base_rel, "results/extended")
+        res = (
+            verify_block_e4_artifact_inventory(base_path, external_backup_path=ext_backup)
+            if ext_backup is not None
+            else verify_block_e4_artifact_inventory(base_path)
         )
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 2

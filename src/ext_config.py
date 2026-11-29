@@ -419,12 +419,14 @@ def validate_extension_freeze_manifest(
                 )
 
     approved_envs = set(manifest.get("approved_environments", []))
-    if env_meta.get("environment_id") not in approved_envs:
-        raise ValueError(
-            f"Environment {env_meta.get('environment_id')!r} not in approved_environments {sorted(approved_envs)}."
-        )
+    if not approved_envs:
+        raise ValueError("Extension freeze manifest lacks non-empty approved_environments.")
 
     if mode == "live":
+        if env_meta.get("environment_id") not in approved_envs:
+            raise ValueError(
+                f"Environment {env_meta.get('environment_id')!r} not in approved_environments {sorted(approved_envs)}."
+            )
         if not cfg.get("frozen", False):
             raise ValueError(f"Extension block {requested_block!r} has frozen=False; live final execution is blocked.")
         git_state = _get_git_state(repo_root=repo_root)
@@ -1223,5 +1225,144 @@ def verify_block_a_artifact_inventory(
         "modified": modified,
         "missing": missing,
         "added_block_a_files": added,
+        "external_backup_ok": not ext_mismatch,
+    }
+
+
+BLOCK_E4_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
+    ("block_e4_raw", "results/extended/e4/raw"),
+    ("block_e4_selected_features", "results/extended/e4/selected_features"),
+    ("block_e4_pilot", "results/extended/e4/pilot"),
+    ("block_e4_manifests", "results/extended/e4/manifests"),
+    ("block_e4_logs", "results/extended/e4/logs"),
+    ("block_e4_summary", "results/extended/e4/summary"),
+    ("block_e4_figures", "results/extended/e4/figures"),
+    ("block_e4_handoff", "results/extended/e4/handoff"),
+)
+
+
+def resolve_default_external_block_e4_backup(
+    config_id: str | None = None,
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Resolve optional sibling/env Block E4 external backup ZIP path without hardcoding host paths."""
+    env_override = os.environ.get("CS114_BLOCK_E4_BACKUP_ZIP", "").strip()
+    if env_override:
+        return Path(env_override)
+    root = (repo_root or Path.cwd()).resolve()
+    ext_dir = root.parent / f"{root.name}_extension_backup"
+    if not ext_dir.exists():
+        return None
+    if config_id:
+        exact = ext_dir / f"CS114_ML_Extension_E4_Handoff_{config_id}.zip"
+        return exact if exact.exists() else None
+    matches = sorted(ext_dir.glob("CS114_ML_Extension_E4_Handoff_*.zip"))
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_block_e4_artifact_inventory(
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Compute immutable SHA-256 inventory across configs/extension_e4.yaml, all Block E4 outputs, and external backup."""
+    root = (repo_root or Path.cwd()).resolve()
+    entries: dict[str, dict[str, Any]] = {}
+
+    cfg_path = root / "configs" / "extension_e4.yaml"
+    config_id: str | None = None
+    if cfg_path.exists():
+        cfg_obj = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg_obj, dict):
+            config_id = f"extcfg_e4_{compute_config_sha256(cfg_obj)[:12]}"
+        entries["configs/extension_e4.yaml"] = {
+            "category": "block_e4_config",
+            "size_bytes": cfg_path.stat().st_size,
+            "sha256": _sha256_file(cfg_path),
+        }
+
+    for cat, rel_dir in BLOCK_E4_INVENTORY_DIRS:
+        dir_path = root / rel_dir
+        if not dir_path.exists():
+            continue
+        for fp in sorted(dir_path.rglob("*")):
+            if fp.is_file():
+                rel_key = fp.relative_to(root).as_posix()
+                entries[rel_key] = {
+                    "category": cat,
+                    "size_bytes": fp.stat().st_size,
+                    "sha256": _sha256_file(fp),
+                }
+
+    resolved_ext: Path | None = (
+        resolve_default_external_block_e4_backup(config_id=config_id, repo_root=root)
+        if external_backup_path is _AUTO_EXTERNAL_BACKUP
+        else external_backup_path
+    )
+    external_entry: dict[str, Any] | None = None
+    if resolved_ext is not None and resolved_ext.exists():
+        external_entry = {
+            "path": str(resolved_ext),
+            "size_bytes": resolved_ext.stat().st_size,
+            "sha256": _sha256_file(resolved_ext),
+        }
+
+    return {
+        "inventory_version": "1.0",
+        "study": "extended",
+        "study_block": "e4",
+        "config_id": config_id,
+        "tracked_dirs": [d for _, d in BLOCK_E4_INVENTORY_DIRS],
+        "block_e4_file_count": len(entries),
+        "files": entries,
+        "external_backup": external_entry,
+    }
+
+
+def verify_block_e4_artifact_inventory(
+    baseline_path: Path,
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Verify read-only Block E4 artifacts and external backup against saved SHA-256 inventory."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if external_backup_path is _AUTO_EXTERNAL_BACKUP:
+        ext_arg = resolve_default_external_block_e4_backup(config_id=baseline.get("config_id"), repo_root=repo_root)
+        if ext_arg is None and baseline.get("external_backup"):
+            ext_arg = Path(baseline["external_backup"]["path"])
+    else:
+        ext_arg = external_backup_path
+
+    current = build_block_e4_artifact_inventory(
+        repo_root=repo_root,
+        external_backup_path=ext_arg,
+    )
+    base_files = baseline.get("files", {})
+    cur_files = current.get("files", {})
+
+    missing = sorted(k for k in base_files if k not in cur_files)
+    added = sorted(k for k in cur_files if k not in base_files)
+    modified = sorted(
+        k
+        for k in base_files
+        if k in cur_files and base_files[k]["sha256"] != cur_files[k]["sha256"]
+    )
+
+    ext_mismatch = False
+    base_ext = baseline.get("external_backup")
+    cur_ext = current.get("external_backup")
+    if base_ext is not None:
+        if cur_ext is None or base_ext["sha256"] != cur_ext["sha256"]:
+            ext_mismatch = True
+
+    ok = not missing and not added and not modified and not ext_mismatch
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "inventory_version": baseline.get("inventory_version", "1.0"),
+        "study_block": "e4",
+        "baseline_count": len(base_files),
+        "current_count": len(cur_files),
+        "modified": modified,
+        "missing": missing,
+        "added_block_e4_files": added,
         "external_backup_ok": not ext_mismatch,
     }

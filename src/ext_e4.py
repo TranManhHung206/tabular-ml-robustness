@@ -26,6 +26,8 @@ from src.config import (
     compute_canonical_hash,
     compute_config_sha256,
     compute_effective_model_config_hash,
+    compute_execution_key,
+    compute_scientific_cell_key,
     derive_model_seed,
     derive_noise_seeds,
     derive_selector_seed,
@@ -324,16 +326,20 @@ def audit_e4_core_sources(
     if not core_fm_path.exists():
         issues.append({"issue_type": "missing_core_freeze_manifest", "detail": str(core_fm_path)})
         core_fm = None
+        core_fm_sha = None
     else:
         core_fm = json.loads(core_fm_path.read_text(encoding="utf-8"))
+        core_fm_sha = _sha256_file(core_fm_path)
         if core_cfg_sha and core_fm.get("config_sha256") != core_cfg_sha:
             issues.append({
                 "issue_type": "core_manifest_config_sha_mismatch",
                 "detail": f"{core_fm.get('config_sha256')} != {core_cfg_sha}",
             })
-        if core_fm.get("manifest_kind") is not None and core_fm.get("manifest_kind") != "core":
-            # Core freeze_manifest.json historically omits manifest_kind; only reject non-core explicit labels.
-            pass
+        if core_fm.get("manifest_kind") not in (None, "core"):
+            issues.append({
+                "issue_type": "invalid_core_manifest_kind",
+                "detail": f"Expected None or 'core', got {core_fm.get('manifest_kind')!r}",
+            })
 
     if core_cfg is not None:
         if core_cfg.get("preprocessing") != cfg.get("preprocessing"):
@@ -395,21 +401,30 @@ def audit_e4_core_sources(
             if proc_sha != core_fm.get("dataset_snapshots", {}).get(ds) or sp_check["split_id"] != core_fm.get("split_ids", {}).get(ds):
                 issues.append({"issue_type": "core_freeze_manifest_dataset_mismatch", "dataset": ds, "detail": f"{sp_check['split_id']} / {proc_sha}"})
 
-        # Handle jannis historical split manifest duplicate_policy='pending_preflight' only under strict exact invariants.
+        # Strict jannis-only historical exception (E4-F6): pending_preflight -> none iff jannis, 0 drops, raw==proc, valid Core provenance.
         split_dup_policy = str(sp.get("duplicate_policy", ""))
         cfg_dup_policy = str(ds_cfg["duplicate_policy"])
         n_rows_dropped = int(sp.get("n_rows_dropped", 0))
         policy_note: str | None = None
         if split_dup_policy != cfg_dup_policy:
+            core_jannis_valid = (
+                ds == "jannis"
+                and core_fm is not None
+                and core_cfg is not None
+                and core_cfg_sha == str(core_ref["expected_core_config_sha256"])
+                and proc_sha == core_fm.get("dataset_snapshots", {}).get("jannis")
+                and sp_check["split_id"] == core_fm.get("split_ids", {}).get("jannis")
+            )
             if (
                 split_dup_policy == "pending_preflight"
                 and cfg_dup_policy == "none"
                 and n_rows_dropped == 0
                 and raw_sha == proc_sha
+                and core_jannis_valid
             ):
                 policy_note = (
-                    "Core split manifest recorded historical 'pending_preflight' before D6-jannis approval ('none'); "
-                    "zero rows dropped and raw_snapshot_sha256 == processed_snapshot_sha256 verified."
+                    "Core split manifest for jannis recorded historical 'pending_preflight' before D6-jannis approval ('none'); "
+                    "zero rows dropped, raw_snapshot_sha256 == processed_snapshot_sha256, and Core frozen provenance verified."
                 )
             else:
                 issues.append({
@@ -458,6 +473,7 @@ def audit_e4_core_sources(
             "dn_n100": dn,
             "raw_snapshot_sha256": raw_sha,
             "processed_snapshot_sha256": proc_sha,
+            "preflight_manifest_sha256": _sha256_file(pf_path),
             "split_id": sp_check["split_id"],
             "split_manifest_sha256": sp_check["split_manifest_sha256"],
             "split_content_sha256": sp_check["split_content_sha256"],
@@ -517,13 +533,24 @@ def audit_e4_core_sources(
                     continue
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-                # Validate CSV & sidecar core provenance.
+                # Validate CSV & sidecar core provenance + recomputed Core identities (E4-F1).
                 csv_sha = _sha256_file(csv_path)
                 meta_sha = _sha256_file(meta_path)
                 k_expected = d0 if model_id in ("rf_filter", "random_selection") else (d0 + dn)
                 exp_model_seed = derive_model_seed(ds, seed, model_id, scheme_version=scheme)
 
                 basic_errs: list[str] = []
+                if rec.get("run_id") != csv_path.stem:
+                    basic_errs.append(f"run_id={rec.get('run_id')!r} != {csv_path.stem!r}")
+                if (
+                    rec.get("experiment") != "E2"
+                    or rec.get("condition") != cond
+                    or rec.get("dataset") != ds
+                    or rec.get("model") != model_id
+                    or _to_int_or_none(rec.get("repeat_seed")) != seed
+                    or _to_int_or_none(rec.get("openml_id")) != int(ds_cfg["openml_id"])
+                ):
+                    basic_errs.append("CSV cell coordinates or openml_id mismatch")
                 if rec["status"] != "success" or meta.get("status") != "success" or meta.get("phase") != "final":
                     basic_errs.append(f"bad status/phase: {rec['status']}/{meta.get('status')}/{meta.get('phase')}")
                 if rec["config_id"] != core_cfg_id or meta.get("freeze_manifest_config_sha256") != core_cfg_sha:
@@ -534,6 +561,28 @@ def audit_e4_core_sources(
                     basic_errs.append(f"env {rec['environment_id']} not approved")
                 if _to_int_or_none(meta.get("cpu_threads")) != expected_cpu_threads:
                     basic_errs.append(f"cpu_threads={meta.get('cpu_threads')} != {expected_cpu_threads}")
+                exp_core_cell = compute_scientific_cell_key(
+                    experiment="E2",
+                    dataset=ds,
+                    dataset_snapshot_id=proc_sha,
+                    condition=cond,
+                    model=model_id,
+                    repeat_seed=seed,
+                    split_id=sp_check["split_id"],
+                    config_id=core_cfg_id,
+                )
+                exp_core_exec = compute_execution_key(
+                    identity_key=exp_core_cell,
+                    phase="final",
+                    git_commit=core_git,
+                    environment_id=rec["environment_id"],
+                    device=rec["device"],
+                    cpu_threads=expected_cpu_threads,
+                )
+                if meta.get("scientific_cell_key") != exp_core_cell or meta.get("execution_key") != exp_core_exec:
+                    basic_errs.append(
+                        f"core key mismatch: cell={meta.get('scientific_cell_key')}!={exp_core_cell}, exec={meta.get('execution_key')}!={exp_exec_key if False else exp_core_exec}"
+                    )
                 if rec["split_id"] != sp_check["split_id"] or meta.get("dataset_snapshot_id") != proc_sha:
                     basic_errs.append("split_id or snapshot_id mismatch")
                 if (
@@ -775,6 +824,7 @@ def audit_e4_core_sources(
         "status": "PASS" if all_ok else "FAIL",
         "bit_exact_training_reproducibility_claimed": False,
         "core_config_sha256": core_cfg_sha,
+        "core_freeze_manifest_sha256": core_fm_sha,
         "core_git_commit": core_fm.get("git_commit") if core_fm else None,
         "core_config_id": core_fm.get("config_id") if core_fm else None,
         "verify_actual_dataset_snapshots": bool(verify_actual_dataset_snapshots),
@@ -799,9 +849,7 @@ def audit_e4_core_sources(
         },
     }
     if output_audit_path is not None:
-        compact_report = dict(report)
-        # Strip large raw ranking/importance arrays from top-level summary? Keep complete provenance hashes & rankings for traceability.
-        write_json_atomic(output_audit_path, compact_report)
+        write_json_atomic(output_audit_path, report)
     return report
 
 
@@ -823,24 +871,52 @@ def collect_block_e4_dependency_fingerprints(
     ranking_hashes = {k: v["source_selected_features_sha256"] for k, v in sorted(audit["rf_rankings"].items())}
     ranking_ids = {k: v["source_ranking_id"] for k, v in sorted(audit["rf_rankings"].items())}
     anchor_hashes = {
-        "rf_filter": {k: {"csv": v["source_csv_sha256"], "sel": v["source_selected_features_sha256"]} for k, v in sorted(audit["rf_50pct_anchors"].items())},
-        "random_selection": {k: {"csv": v["source_csv_sha256"], "sel": v["source_selected_features_sha256"]} for k, v in sorted(audit["random_50pct_anchors"].items())},
-        "full_mlp": {k: {"csv": v["source_csv_sha256"], "meta": v["source_meta_sha256"]} for k, v in sorted(audit["full_mlp_n100_refs"].items())},
+        "rf_filter": {
+            k: {
+                "run_id": v["source_run_id"],
+                "csv": v["source_csv_sha256"],
+                "meta": v["source_meta_sha256"],
+                "sel": v["source_selected_features_sha256"],
+            }
+            for k, v in sorted(audit["rf_50pct_anchors"].items())
+        },
+        "random_selection": {
+            k: {
+                "run_id": v["source_run_id"],
+                "csv": v["source_csv_sha256"],
+                "meta": v["source_meta_sha256"],
+                "sel": v["source_selected_features_sha256"],
+            }
+            for k, v in sorted(audit["random_50pct_anchors"].items())
+        },
+        "full_mlp": {
+            k: {
+                "run_id": v["source_run_id"],
+                "csv": v["source_csv_sha256"],
+                "meta": v["source_meta_sha256"],
+            }
+            for k, v in sorted(audit["full_mlp_n100_refs"].items())
+        },
     }
+    preflight_hashes = {ds: v["preflight_manifest_sha256"] for ds, v in ds_prov.items()}
     provenance_bundle = {
         "core_config_sha256": audit["core_config_sha256"],
+        "core_freeze_manifest_sha256": audit["core_freeze_manifest_sha256"],
         "core_git_commit": audit["core_git_commit"],
         "dataset_provenance": ds_prov,
+        "preflight_manifest_sha256": preflight_hashes,
         "ranking_ids": ranking_ids,
         "ranking_hashes": ranking_hashes,
         "anchor_hashes": anchor_hashes,
     }
     return {
         "core_config_sha256": audit["core_config_sha256"],
+        "core_freeze_manifest_sha256": audit["core_freeze_manifest_sha256"],
         "core_config_id": audit["core_config_id"],
         "core_git_commit": audit["core_git_commit"],
         "dataset_snapshots": {ds: v["processed_snapshot_sha256"] for ds, v in ds_prov.items()},
         "raw_snapshots": {ds: v["raw_snapshot_sha256"] for ds, v in ds_prov.items()},
+        "preflight_manifest_sha256": preflight_hashes,
         "split_ids": {ds: v["split_id"] for ds, v in ds_prov.items()},
         "split_manifest_sha256": {ds: v["split_manifest_sha256"] for ds, v in ds_prov.items()},
         "split_content_sha256": {ds: v["split_content_sha256"] for ds, v in ds_prov.items()},
@@ -1369,98 +1445,349 @@ def run_block_e4_smoke(
     return summary
 
 
+def _validate_e4_final_record(
+    csv_path: Path,
+    cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    audit: dict[str, Any],
+    *,
+    output_root: str,
+    expected_new_set: set[tuple[str, float, str, int]],
+    repo_root: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None, str | None, tuple[str, float, str, int] | None]:
+    """Validate one E4 final CSV/sidecar/selection trio strictly (shared by E4-F2 analyzer and E4-F3 resume).
+
+    Returns (validated_record, issue_type, issue_detail, failed_cell_tuple_if_failed).
+    """
+    meta_path = csv_path.with_name(csv_path.stem + ".meta.json")
+    if not meta_path.exists():
+        return None, "missing_sidecar", "Missing .meta.json", None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, "corrupt_sidecar", str(exc), None
+    if not isinstance(meta, dict):
+        return None, "corrupt_sidecar", "Sidecar is not a JSON object", None
+
+    if meta.get("study") != "extended" or meta.get("study_block") != "e4" or meta.get("phase") != "final":
+        return None, "wrong_study_block_or_phase", f"{meta.get('study')}/{meta.get('study_block')}/{meta.get('phase')}", None
+
+    rec, row_err = _read_single_csv_row(csv_path)
+    if row_err or rec is None:
+        return None, "invalid_csv", row_err or "CSV read failed", None
+    if rec.get("run_id") != csv_path.stem:
+        return None, "run_id_filename_mismatch", f"{rec.get('run_id')!r} != {csv_path.stem!r}", None
+
+    ds = rec["dataset"]
+    model_id = rec["model"]
+    rep_seed = _to_int_or_none(rec.get("repeat_seed"))
+    q_val = _to_float_or_none(meta.get("budget_ratio"))
+
+    scope = manifest.get("scope", {})
+    deps = manifest.get("dependency_fingerprints", {})
+    new_ratios = [float(r) for r in scope.get("new_budget_ratios", [])]
+    q_norm = next((r for r in new_ratios if q_val is not None and abs(float(r) - q_val) <= 1e-9), None)
+
+    if rec.get("status") != "success" or meta.get("status") != "success":
+        failed_ct = (ds, float(q_norm), model_id, rep_seed) if (q_norm is not None and rep_seed is not None) else None
+        return None, "failed_or_incomplete_excluded", f"csv_status={rec.get('status')!r}, meta_status={meta.get('status')!r}", failed_ct
+
+    cond = str(cfg["e4"]["condition"])
+    if rec["experiment"] != "E4" or rec["condition"] != cond:
+        return None, "invalid_experiment_or_condition", f"{rec['experiment']}/{rec['condition']}", None
+
+    if q_norm is None or rep_seed is None or (ds, float(q_norm), model_id, rep_seed) not in expected_new_set:
+        return None, "unexpected_experimental_cell", f"{ds}/{q_val}/{model_id}/seed{rep_seed}", None
+
+    d0 = int(deps["n_features"][ds])
+    dn = compute_dn(d0, cond)
+    k_exp = compute_e4_k(d0, dn, q_norm)
+    q_tag = format_budget_tag(q_norm)
+    scheme = str(cfg["seed_scheme_version"])
+    sel_exp_sem = str(cfg["e4"].get("selector_seed_experiment_semantic", "E2"))
+    expected_cpu_threads = int(cfg["execution"]["cpu_threads"])
+    approved_envs = set(manifest.get("approved_environments", []))
+    subset_id = str(deps["subset_ids"][ds])
+    split_id_exp = str(deps["split_ids"][ds])
+    ds_snap_exp = str(deps["dataset_snapshots"][ds])
+    raw_snap_exp = str(deps["raw_snapshots"][ds])
+    n_train_exp = int(deps["split_counts"][ds]["n_train_used"])
+    mlp_arch = cfg["models"]["selected"][ds]["mlp"]
+    cand_exp = str(mlp_arch["candidate_id"])
+    eff_hash_exp = str(deps["selected_mlp_config_hashes"][ds])
+    exp_n_params = expected_mlp_n_params(k_exp, mlp_arch["hidden_dims"])
+    exp_model_seed = derive_model_seed(ds, rep_seed, model_id, scheme_version=scheme)
+    exp_sel_seed = derive_selector_seed(ds, rep_seed, sel_exp_sem, cond, model_id, scheme_version=scheme)
+    exp_nseeds = derive_noise_seeds(ds, rep_seed, scheme_version=scheme)
+    core_fp = audit["full_mlp_n100_refs"][f"{ds}_seed{rep_seed}"]["source_noise_fingerprint"]
+    cell_tag = f"{ds}_seed{rep_seed}"
+
+    cell_key = compute_ext_scientific_cell_key(
+        study_block="e4",
+        dataset=ds,
+        dataset_snapshot_id=ds_snap_exp,
+        parent_split_id=split_id_exp,
+        subset_id=subset_id,
+        n_train=n_train_exp,
+        experiment="E4",
+        condition=cond,
+        actual_dn=dn,
+        model=model_id,
+        selector=model_id,
+        k_effective=k_exp,
+        repeat_seed=rep_seed,
+        config_id=str(manifest["config_id"]),
+        noise_scheme_version=scheme,
+    )
+    exec_key = compute_ext_execution_key(
+        identity_key=cell_key,
+        study_block="e4",
+        phase="final",
+        git_commit=str(manifest["git_commit"]),
+        environment_id=rec["environment_id"],
+        device=rec["device"],
+        cpu_threads=expected_cpu_threads,
+    )
+
+    noise_ratio_val = _to_float_or_none(rec.get("noise_ratio"))
+    actual_noise_ratio_val = _to_float_or_none(meta.get("actual_noise_ratio"))
+    if (
+        _to_int_or_none(rec["openml_id"]) != int(cfg["datasets"][ds]["openml_id"])
+        or rec["split_id"] != split_id_exp
+        or meta.get("parent_split_id") != split_id_exp
+        or meta.get("subset_id") != subset_id
+        or meta.get("dataset_snapshot_id") != ds_snap_exp
+        or meta.get("raw_snapshot_id") != raw_snap_exp
+        or _to_int_or_none(rec["n_train"]) != n_train_exp
+        or _to_int_or_none(rec["n_original_features"]) != d0
+        or _to_int_or_none(rec["n_noise_features"]) != dn
+        or _to_int_or_none(rec["n_selected_features"]) != k_exp
+        or _to_int_or_none(meta.get("input_dim")) != k_exp
+        or _to_int_or_none(rec["n_params"]) != exp_n_params
+        or _to_int_or_none(meta.get("n_params")) != exp_n_params
+        or meta.get("budget_tag") != q_tag
+        or noise_ratio_val is None
+        or abs(noise_ratio_val - float(cfg["noise"]["levels"][cond])) > 1e-9
+        or actual_noise_ratio_val is None
+        or abs(actual_noise_ratio_val - compute_actual_noise_ratio(d0, dn)) > 1e-9
+    ):
+        return None, "dimension_split_or_snapshot_mismatch", f"{ds}/{q_tag}/seed{rep_seed}", None
+
+    if (
+        rec["config_id"] != manifest["config_id"]
+        or meta.get("freeze_manifest_config_id") != manifest["config_id"]
+        or meta.get("freeze_manifest_config_sha256") != manifest["config_sha256"]
+        or rec["git_commit"] != manifest["git_commit"]
+        or meta.get("freeze_manifest_git_commit") != manifest["git_commit"]
+        or rec["environment_id"] not in approved_envs
+        or _to_int_or_none(meta.get("cpu_threads")) != expected_cpu_threads
+        or meta.get("candidate_id") != cand_exp
+        or meta.get("effective_model_config_hash") != eff_hash_exp
+        or meta.get("scientific_cell_key") != cell_key
+        or meta.get("execution_key") != exec_key
+        or _to_int_or_none(rec["model_seed"]) != exp_model_seed
+        or _to_int_or_none(rec["selector_seed"]) != exp_sel_seed
+        or _to_int_or_none(rec["noise_seed"]) != int(exp_nseeds["train"])
+        or _to_int_or_none(rec["split_seed"]) != int(cfg["split"]["split_seed"])
+        or _to_int_or_none(rec["subsample_seed"]) != int(cfg["split"]["subsample_seed"])
+    ):
+        return None, "provenance_or_identity_mismatch", f"cell={cell_key}", None
+
+    exp_seed_manifest = {
+        "noise": {k: int(v) for k, v in exp_nseeds.items()},
+        "model_seed": int(exp_model_seed),
+        "selector_seed": int(exp_sel_seed),
+    }
+    if meta.get("seed_stream_manifest") != exp_seed_manifest or meta.get("noise_fingerprint") != core_fp:
+        return None, "noise_or_seed_stream_mismatch", f"{ds}/seed{rep_seed}", None
+
+    metrics_vals: dict[str, float | None] = {}
+    for m_col in ("val_accuracy", "val_macro_f1", "test_accuracy", "test_macro_f1"):
+        mv = _to_float_or_none(rec.get(m_col))
+        if mv is None or not (0.0 <= mv <= 1.0):
+            return None, "invalid_metrics", f"{m_col}={rec.get(m_col)!r}", None
+        metrics_vals[m_col] = mv
+    for opt_src, opt_key, val_raw in (
+        ("csv", "test_roc_auc", rec.get("test_roc_auc")),
+        ("meta", "val_roc_auc", meta.get("val_roc_auc")),
+    ):
+        if val_raw not in (None, "", "NA"):
+            ov = _to_float_or_none(val_raw)
+            if ov is None or not (0.0 <= ov <= 1.0):
+                return None, "invalid_optional_roc_auc", f"{opt_src}:{opt_key}={val_raw!r}", None
+            if opt_key == "test_roc_auc":
+                metrics_vals["test_roc_auc"] = ov
+        elif opt_key == "test_roc_auc":
+            metrics_vals["test_roc_auc"] = None
+
+    val_loss = _to_float_or_none(meta.get("val_loss"))
+    if val_loss is None or val_loss < 0.0:
+        return None, "invalid_val_loss", f"val_loss={meta.get('val_loss')!r}", None
+
+    sel_t = _to_float_or_none(rec.get("selector_time"))
+    trn_t = _to_float_or_none(rec.get("train_time"))
+    tot_t = _to_float_or_none(rec.get("total_fit_time"))
+    tb = meta.get("timing_breakdown")
+    if (
+        sel_t is None or sel_t < 0.0
+        or trn_t is None or trn_t < 0.0
+        or tot_t is None or tot_t < 0.0
+        or abs(tot_t - (sel_t + trn_t)) > 1e-6
+        or not isinstance(tb, dict)
+    ):
+        return None, "invalid_runtime_fields", f"sel={sel_t}, trn={trn_t}, tot={tot_t}", None
+
+    tb_rf_new = _to_float_or_none(tb.get("actual_new_rf_fit_time"))
+    tb_oh = _to_float_or_none(tb.get("actual_selection_slicing_overhead"))
+    tb_src_rf = _to_float_or_none(tb.get("historical_source_rf_fit_time"))
+    tb_e2e = _to_float_or_none(tb.get("estimated_standalone_end_to_end_time"))
+    if (
+        tb_rf_new is None or abs(tb_rf_new - 0.0) > 1e-12
+        or tb_oh is None or tb_oh < 0.0
+        or tb_src_rf is None or tb_src_rf < 0.0
+        or tb_e2e is None or tb_e2e < 0.0
+        or abs(tb_oh - sel_t) > 1e-6
+    ):
+        return None, "invalid_timing_breakdown", str(tb), None
+
+    sel_rel = meta.get("selected_features_path")
+    if not _is_portable_rel_str(sel_rel):
+        return None, "non_portable_selection_path", str(sel_rel), None
+    try:
+        sel_abs = resolve_safe_extension_path(str(sel_rel), output_root, repo_root=repo_root)
+    except ValueError as exc:
+        return None, "unsafe_selection_path", str(exc), None
+    if not sel_abs.exists():
+        return None, "missing_selection_json", str(sel_rel), None
+    try:
+        sel_payload = json.loads(sel_abs.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, "corrupt_selection_json", str(exc), None
+
+    src_rk = audit["rf_rankings"][cell_tag] if model_id == "rf_filter" else None
+    sel_errs = validate_e4_selection_artifact_payload(
+        sel_payload,
+        expected_run_id=rec["run_id"],
+        expected_dataset=ds,
+        expected_budget_ratio=float(q_norm),
+        expected_selector=model_id,
+        expected_selector_seed=exp_sel_seed,
+        expected_d0=d0,
+        expected_dn=dn,
+        expected_k=k_exp,
+        source_ranking_entry=src_rk,
+    )
+    if sel_errs:
+        return None, "invalid_selection_json", "; ".join(sel_errs), None
+
+    diag = sel_payload["diagnostics"]
+    if (
+        _to_int_or_none(rec["selected_original_count"]) != int(diag["selected_original_count"])
+        or _to_int_or_none(rec["selected_noise_count"]) != int(diag["selected_noise_count"])
+        or meta.get("diagnostics") != diag
+    ):
+        return None, "selection_diagnostics_mismatch", "CSV/meta/selection JSON diagnostics mismatch", None
+
+    if model_id == "rf_filter":
+        assert src_rk is not None
+        if (
+            meta.get("rf_fit_reused") is not True
+            or meta.get("source_ranking_id") != src_rk["source_ranking_id"]
+            or meta.get("source_ranking_sha256") != src_rk["source_selected_features_sha256"]
+        ):
+            return None, "source_ranking_provenance_mismatch", f"{meta.get('source_ranking_id')}", None
+    else:
+        if meta.get("rf_fit_reused") is not False:
+            return None, "rf_fit_reused_flag_invalid", f"{meta.get('rf_fit_reused')!r}", None
+
+    validated = {
+        "csv_row": rec,
+        "cell_tuple": (ds, float(q_norm), model_id, rep_seed),
+        "run_id": rec["run_id"],
+        "is_source_reference": False,
+        "source_study": "extended_e4",
+        "source_run_id": rec["run_id"],
+        "source_config_id": rec["config_id"],
+        "source_commit": rec["git_commit"],
+        "source_scientific_cell_key": cell_key,
+        "source_execution_key": exec_key,
+        "source_artifact_sha256": _sha256_file(csv_path),
+        "source_ranking_id": sel_payload.get("source_ranking_id", "NA"),
+        "equivalence_status": "NEW_FINAL_FIT",
+        "dataset": ds,
+        "openml_id": int(rec["openml_id"]),
+        "budget_ratio": float(q_norm),
+        "budget_tag": q_tag,
+        "model": model_id,
+        "condition": cond,
+        "d0": d0,
+        "dn": dn,
+        "k": k_exp,
+        "input_dim": k_exp,
+        "n_params": exp_n_params,
+        "n_train": n_train_exp,
+        "repeat_seed": rep_seed,
+        "split_id": rec["split_id"],
+        "subset_id": subset_id,
+        "environment_id": rec["environment_id"],
+        "val_accuracy": float(metrics_vals["val_accuracy"]),
+        "val_macro_f1": float(metrics_vals["val_macro_f1"]),
+        "test_accuracy": float(metrics_vals["test_accuracy"]),
+        "test_macro_f1": float(metrics_vals["test_macro_f1"]),
+        "test_roc_auc": metrics_vals["test_roc_auc"],
+        "actual_new_rf_fit_time": 0.0,
+        "actual_new_selection_slicing_overhead": tb_oh,
+        "actual_new_predictor_train_time": trn_t,
+        "historical_source_rf_fit_time": tb_src_rf,
+        "historical_source_selector_time": 0.0,
+        "historical_source_train_time": 0.0,
+        "estimated_standalone_per_config_pipeline_time": tb_e2e,
+        "rf_fit_reused": bool(meta.get("rf_fit_reused")),
+        "random_subsets_nested": sel_payload.get("random_subsets_nested", "NA"),
+        "noise_fingerprint": meta["noise_fingerprint"],
+        "selected_original_count": int(diag["selected_original_count"]),
+        "selected_noise_count": int(diag["selected_noise_count"]),
+        "original_retention": float(diag["original_retention"]),
+        "noise_rejection": float(diag["noise_rejection"]),
+        "expected_random_retention": float(diag["expected_random_retention"]),
+        "expected_random_rejection": float(diag["expected_random_rejection"]),
+    }
+    return validated, None, None, None
+
+
 def find_valid_block_e4_completed_execution(
     raw_dir: Path,
     output_root: str,
     *,
+    cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    audit: dict[str, Any],
     execution_key: str,
     scientific_cell_key: str,
-    config_id: str,
-    git_commit: str,
-    environment_id: str,
-    dataset_snapshot_id: str,
-    parent_split_id: str,
-    subset_id: str,
-    expected_candidate_id: str,
-    expected_effective_model_hash: str,
-    expected_dataset: str,
-    expected_budget_ratio: float,
-    expected_model: str,
-    expected_selector_seed: int,
-    expected_d0: int,
-    expected_dn: int,
-    expected_k: int,
-    expected_noise_fingerprint: dict[str, str],
-    source_ranking_entry: dict[str, Any] | None = None,
+    target_cell: tuple[str, float, str, int],
     repo_root: Path | None = None,
 ) -> Path | None:
-    """Strict extension-only resume locator for Block E4 final runs (F5 parity)."""
+    """Strict extension-only resume locator for Block E4 final runs synchronized with analyzer validator (E4-F3)."""
     if not raw_dir.exists():
         return None
-    for meta_path in sorted(raw_dir.glob("*.meta.json")):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(meta, dict):
-            continue
-        if (
-            meta.get("study") != "extended"
-            or meta.get("study_block") != "e4"
-            or meta.get("execution_key") != execution_key
-            or meta.get("scientific_cell_key") != scientific_cell_key
-            or meta.get("phase") != "final"
-            or meta.get("status") != "success"
-        ):
-            continue
-        csv_path = meta_path.with_name(meta_path.name[: -len(".meta.json")] + ".csv")
-        if not csv_path.exists():
-            continue
-        rec, err = _read_single_csv_row(csv_path)
-        if err or rec is None or rec.get("run_id") != csv_path.stem or rec.get("status") != "success":
+    target_set = {target_cell}
+    for csv_path in sorted(raw_dir.glob("*.csv")):
+        validated, issue_type, _, _ = _validate_e4_final_record(
+            csv_path=csv_path,
+            cfg=cfg,
+            manifest=manifest,
+            audit=audit,
+            output_root=output_root,
+            expected_new_set=target_set,
+            repo_root=repo_root,
+        )
+        if issue_type is not None or validated is None:
             continue
         if (
-            rec["config_id"] != config_id
-            or rec["git_commit"] != git_commit
-            or rec["environment_id"] != environment_id
-            or rec["split_id"] != parent_split_id
-            or meta.get("parent_split_id") != parent_split_id
-            or meta.get("subset_id") != subset_id
-            or meta.get("dataset_snapshot_id") != dataset_snapshot_id
-            or meta.get("candidate_id") != expected_candidate_id
-            or meta.get("effective_model_config_hash") != expected_effective_model_hash
-            or meta.get("noise_fingerprint") != expected_noise_fingerprint
+            validated["source_execution_key"] == execution_key
+            and validated["source_scientific_cell_key"] == scientific_cell_key
         ):
-            continue
-        if not all(_to_float_or_none(rec.get(m)) is not None for m in ("val_accuracy", "val_macro_f1", "test_accuracy", "test_macro_f1")):
-            continue
-        sel_rel = meta.get("selected_features_path")
-        if not _is_portable_rel_str(sel_rel):
-            continue
-        try:
-            sel_abs = resolve_safe_extension_path(str(sel_rel), output_root, repo_root=repo_root)
-        except ValueError:
-            continue
-        if not sel_abs.exists():
-            continue
-        try:
-            sel_payload = json.loads(sel_abs.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if validate_e4_selection_artifact_payload(
-            sel_payload,
-            expected_run_id=rec["run_id"],
-            expected_dataset=expected_dataset,
-            expected_budget_ratio=expected_budget_ratio,
-            expected_selector=expected_model,
-            expected_selector_seed=expected_selector_seed,
-            expected_d0=expected_d0,
-            expected_dn=expected_dn,
-            expected_k=expected_k,
-            source_ranking_entry=source_ranking_entry,
-        ):
-            continue
-        return csv_path
+            return csv_path
     return None
 
 
@@ -1632,25 +1959,12 @@ def run_block_e4_final(
             done_csv = find_valid_block_e4_completed_execution(
                 raw_dir,
                 output_root,
+                cfg=cfg,
+                manifest=manifest,
+                audit=audit,
                 execution_key=exec_key,
                 scientific_cell_key=cell_key,
-                config_id=config_id,
-                git_commit=str(env_meta["git_commit"]),
-                environment_id=str(env_meta["environment_id"]),
-                dataset_snapshot_id=ds_snapshot,
-                parent_split_id=tx_bundle.split_id,
-                subset_id=subset_id,
-                expected_candidate_id=cand_id,
-                expected_effective_model_hash=eff_hash,
-                expected_dataset=ds,
-                expected_budget_ratio=q,
-                expected_model=model_id,
-                expected_selector_seed=sel_seed,
-                expected_d0=tx_bundle.d0,
-                expected_dn=dn_expected,
-                expected_k=k,
-                expected_noise_fingerprint=expected_fps,
-                source_ranking_entry=src_ranking_entry,
+                target_cell=(ds, float(q), model_id, rep_seed),
                 repo_root=root,
             )
             if done_csv is not None:
@@ -2021,176 +2335,23 @@ def analyze_block_e4_results(
 
     if safe_raw_dir.exists():
         for csv_path in sorted(safe_raw_dir.glob("*.csv")):
-            meta_path = csv_path.with_name(csv_path.stem + ".meta.json")
-            if not meta_path.exists():
-                issues.append({"issue_type": "missing_sidecar", "file": str(csv_path), "detail": "Missing .meta.json"})
-                continue
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                issues.append({"issue_type": "corrupt_sidecar", "file": str(meta_path), "detail": str(exc)})
-                continue
-            if meta.get("study") != "extended" or meta.get("study_block") != "e4" or meta.get("phase") != "final":
-                issues.append({"issue_type": "wrong_study_block_or_phase", "file": str(csv_path), "detail": f"{meta.get('study_block')}/{meta.get('phase')}"})
-                continue
-            rec, row_err = _read_single_csv_row(csv_path)
-            if row_err or rec is None or rec.get("run_id") != csv_path.stem:
-                issues.append({"issue_type": "invalid_csv", "file": str(csv_path), "detail": row_err or "run_id mismatch"})
-                continue
-
-            ds = rec["dataset"]
-            model_id = rec["model"]
-            rep_seed = _to_int_or_none(rec.get("repeat_seed"))
-            q_val = _to_float_or_none(meta.get("budget_ratio"))
-            if rec.get("status") != "success":
-                failed_excluded += 1
-                if rep_seed is not None and q_val is not None:
-                    failed_cells_seen.add((ds, round(q_val, 4), model_id, rep_seed))
-                issues.append({"issue_type": "failed_or_incomplete_excluded", "file": str(csv_path), "detail": f"status={rec.get('status')}"})
-                continue
-
-            if ds not in d0_map or rep_seed is None or q_val is None:
-                issues.append({"issue_type": "out_of_scope", "file": str(csv_path), "detail": f"{ds}/{q_val}/{rep_seed}"})
-                continue
-            q_norm = next((r for r in scope["new_budget_ratios"] if abs(float(r) - q_val) <= 1e-9), None)
-            if q_norm is None or (ds, float(q_norm), model_id, rep_seed) not in expected_new_set:
-                issues.append({"issue_type": "unexpected_experimental_cell", "file": str(csv_path), "detail": f"{ds}/{q_val}/{model_id}/seed{rep_seed}"})
-                continue
-
-            d0 = d0_map[ds]
-            dn = compute_dn(d0, cond)
-            k_exp = compute_e4_k(d0, dn, q_norm)
-            subset_id = str(deps["subset_ids"][ds])
-            cell_key = compute_ext_scientific_cell_key(
-                study_block="e4",
-                dataset=ds,
-                dataset_snapshot_id=str(deps["dataset_snapshots"][ds]),
-                parent_split_id=str(deps["split_ids"][ds]),
-                subset_id=subset_id,
-                n_train=int(deps["split_counts"][ds]["n_train_used"]),
-                experiment="E4",
-                condition=cond,
-                actual_dn=dn,
-                model=model_id,
-                selector=model_id,
-                k_effective=k_exp,
-                repeat_seed=rep_seed,
-                config_id=str(manifest["config_id"]),
-                noise_scheme_version=scheme,
+            validated, issue_type, issue_detail, failed_ct = _validate_e4_final_record(
+                csv_path=csv_path,
+                cfg=cfg,
+                manifest=manifest,
+                audit=audit,
+                output_root=output_root,
+                expected_new_set=expected_new_set,
+                repo_root=root,
             )
-            exec_key = compute_ext_execution_key(
-                identity_key=cell_key,
-                study_block="e4",
-                phase="final",
-                git_commit=str(manifest["git_commit"]),
-                environment_id=rec["environment_id"],
-                device=rec["device"],
-                cpu_threads=int(cfg["execution"]["cpu_threads"]),
-            )
-            exp_sel_seed = derive_selector_seed(ds, rep_seed, sel_exp_sem, cond, model_id, scheme_version=scheme)
-            exp_model_seed = derive_model_seed(ds, rep_seed, model_id, scheme_version=scheme)
-            exp_n_params = expected_mlp_n_params(k_exp, cfg["models"]["selected"][ds]["mlp"]["hidden_dims"])
-
-            if (
-                rec["config_id"] != manifest["config_id"]
-                or meta.get("freeze_manifest_config_sha256") != manifest["config_sha256"]
-                or rec["git_commit"] != manifest["git_commit"]
-                or (approved_envs and rec["environment_id"] not in approved_envs)
-                or meta.get("scientific_cell_key") != cell_key
-                or meta.get("execution_key") != exec_key
-                or _to_int_or_none(rec["n_original_features"]) != d0
-                or _to_int_or_none(rec["n_noise_features"]) != dn
-                or _to_int_or_none(rec["n_selected_features"]) != k_exp
-                or _to_int_or_none(rec["n_params"]) != exp_n_params
-                or _to_int_or_none(rec["model_seed"]) != exp_model_seed
-                or _to_int_or_none(rec["selector_seed"]) != exp_sel_seed
-            ):
-                issues.append({"issue_type": "provenance_or_identity_mismatch", "file": str(csv_path), "detail": f"cell={cell_key}"})
+            if issue_type is not None or validated is None:
+                if issue_type == "failed_or_incomplete_excluded":
+                    failed_excluded += 1
+                    if failed_ct is not None:
+                        failed_cells_seen.add((failed_ct[0], round(failed_ct[1], 4), failed_ct[2], failed_ct[3]))
+                issues.append({"issue_type": str(issue_type), "file": str(csv_path), "detail": str(issue_detail)})
                 continue
-
-            sel_rel = meta.get("selected_features_path")
-            if not _is_portable_rel_str(sel_rel):
-                issues.append({"issue_type": "non_portable_selection_path", "file": str(csv_path), "detail": str(sel_rel)})
-                continue
-            sel_abs = resolve_safe_extension_path(str(sel_rel), output_root, repo_root=root)
-            if not sel_abs.exists():
-                issues.append({"issue_type": "missing_selection_json", "file": str(csv_path), "detail": str(sel_rel)})
-                continue
-            sel_payload = json.loads(sel_abs.read_text(encoding="utf-8"))
-            cell_tag = f"{ds}_seed{rep_seed}"
-            src_rk = audit["rf_rankings"][cell_tag] if model_id == "rf_filter" else None
-            sel_errs = validate_e4_selection_artifact_payload(
-                sel_payload,
-                expected_run_id=rec["run_id"],
-                expected_dataset=ds,
-                expected_budget_ratio=float(q_norm),
-                expected_selector=model_id,
-                expected_selector_seed=exp_sel_seed,
-                expected_d0=d0,
-                expected_dn=dn,
-                expected_k=k_exp,
-                source_ranking_entry=src_rk,
-            )
-            if sel_errs:
-                issues.append({"issue_type": "invalid_selection_json", "file": str(sel_abs), "detail": "; ".join(sel_errs)})
-                continue
-
-            metrics_vals = {m: _to_float_or_none(rec.get(m)) for m in ("val_accuracy", "val_macro_f1", "test_accuracy", "test_macro_f1", "test_roc_auc")}
-            if any(metrics_vals[m] is None or not (0.0 <= float(metrics_vals[m]) <= 1.0) for m in ("val_accuracy", "val_macro_f1", "test_accuracy", "test_macro_f1")):
-                issues.append({"issue_type": "invalid_metrics", "file": str(csv_path), "detail": str(metrics_vals)})
-                continue
-
-            diag = sel_payload["diagnostics"]
-            tb = meta.get("timing_breakdown", {})
-            accepted.append({
-                "cell_tuple": (ds, float(q_norm), model_id, rep_seed),
-                "run_id": rec["run_id"],
-                "is_source_reference": False,
-                "source_study": "extended_e4",
-                "source_run_id": rec["run_id"],
-                "source_config_id": rec["config_id"],
-                "source_commit": rec["git_commit"],
-                "source_scientific_cell_key": cell_key,
-                "source_execution_key": exec_key,
-                "source_artifact_sha256": _sha256_file(csv_path),
-                "source_ranking_id": sel_payload.get("source_ranking_id", "NA"),
-                "equivalence_status": "NEW_FINAL_FIT",
-                "dataset": ds,
-                "openml_id": int(rec["openml_id"]),
-                "budget_ratio": float(q_norm),
-                "budget_tag": format_budget_tag(q_norm),
-                "model": model_id,
-                "condition": cond,
-                "d0": d0,
-                "dn": dn,
-                "k": k_exp,
-                "input_dim": k_exp,
-                "n_params": exp_n_params,
-                "n_train": int(rec["n_train"]),
-                "repeat_seed": rep_seed,
-                "split_id": rec["split_id"],
-                "subset_id": subset_id,
-                "environment_id": rec["environment_id"],
-                "val_accuracy": float(metrics_vals["val_accuracy"]),
-                "val_macro_f1": float(metrics_vals["val_macro_f1"]),
-                "test_accuracy": float(metrics_vals["test_accuracy"]),
-                "test_macro_f1": float(metrics_vals["test_macro_f1"]),
-                "test_roc_auc": metrics_vals["test_roc_auc"],
-                "actual_new_rf_fit_time": float(tb.get("actual_new_rf_fit_time", 0.0)),
-                "actual_selection_slicing_overhead": float(tb.get("actual_selection_slicing_overhead", rec["selector_time"])),
-                "historical_source_rf_fit_time": float(tb.get("historical_source_rf_fit_time", 0.0)),
-                "train_time": float(rec["train_time"]),
-                "estimated_standalone_end_to_end_time": float(tb.get("estimated_standalone_end_to_end_time", float(rec["total_fit_time"]))),
-                "rf_fit_reused": bool(meta.get("rf_fit_reused", False)),
-                "random_subsets_nested": sel_payload.get("random_subsets_nested", "NA"),
-                "noise_fingerprint": meta["noise_fingerprint"],
-                "selected_original_count": int(diag["selected_original_count"]),
-                "selected_noise_count": int(diag["selected_noise_count"]),
-                "original_retention": float(diag["original_retention"]),
-                "noise_rejection": float(diag["noise_rejection"]),
-                "expected_random_retention": float(diag["expected_random_retention"]),
-                "expected_random_rejection": float(diag["expected_random_rejection"]),
-            })
+            accepted.append(validated)
 
     # Conflict & noise consistency checks
     by_cell: dict[tuple[str, float, str, int], list[dict[str, Any]]] = defaultdict(list)
@@ -2231,7 +2392,7 @@ def analyze_block_e4_results(
         if (c["dataset"], round(float(c["budget_ratio"]), 4), c["model"], int(c["repeat_seed"])) in failed_cells_seen and ct not in present_cells:
             unresolved_failed += 1
 
-    # Assemble 18 verified Core 50% source budget references (NEVER fake raw records)
+    # Assemble 18 verified Core 50% source budget references (NEVER fake raw records or credit historical work as new E4 overhead)
     anchor_rows: list[dict[str, Any]] = []
     anchor_q = float(cfg["e4"]["anchor_budget_ratio"])
     for a in enumerate_e4_source_budget_anchors(cfg, d0_map):
@@ -2272,10 +2433,12 @@ def analyze_block_e4_results(
             "test_macro_f1": float(src["test_macro_f1"]),
             "test_roc_auc": float(src["test_roc_auc"]),
             "actual_new_rf_fit_time": 0.0,
-            "actual_selection_slicing_overhead": 0.0 if model_id == "rf_filter" else float(src["selector_time"]),
+            "actual_new_selection_slicing_overhead": 0.0,
+            "actual_new_predictor_train_time": 0.0,
             "historical_source_rf_fit_time": float(src.get("source_rf_fit_time", 0.0)),
-            "train_time": float(src["train_time"]),
-            "estimated_standalone_end_to_end_time": float(src["total_fit_time"]),
+            "historical_source_selector_time": 0.0 if model_id == "rf_filter" else float(src["selector_time"]),
+            "historical_source_train_time": float(src["train_time"]),
+            "estimated_standalone_per_config_pipeline_time": float(src["total_fit_time"]),
             "rf_fit_reused": True if model_id == "rf_filter" else False,
             "random_subsets_nested": False if model_id == "random_selection" else "NA",
             "selected_original_count": int(src["selected_original_count"]),
@@ -2379,10 +2542,12 @@ def analyze_block_e4_results(
                 ret_a = aggregate_mean_sd([r["original_retention"] for r in grp])
                 rej_a = aggregate_mean_sd([r["noise_rejection"] for r in grp])
                 rf_new_a = aggregate_mean_sd([r["actual_new_rf_fit_time"] for r in grp])
-                oh_a = aggregate_mean_sd([r["actual_selection_slicing_overhead"] for r in grp])
+                oh_new_a = aggregate_mean_sd([r["actual_new_selection_slicing_overhead"] for r in grp])
+                trn_new_a = aggregate_mean_sd([r["actual_new_predictor_train_time"] for r in grp])
                 src_rf_a = aggregate_mean_sd([r["historical_source_rf_fit_time"] for r in grp])
-                trn_a = aggregate_mean_sd([r["train_time"] for r in grp])
-                e2e_a = aggregate_mean_sd([r["estimated_standalone_end_to_end_time"] for r in grp])
+                src_sel_a = aggregate_mean_sd([r["historical_source_selector_time"] for r in grp])
+                src_trn_a = aggregate_mean_sd([r["historical_source_train_time"] for r in grp])
+                e2e_a = aggregate_mean_sd([r["estimated_standalone_per_config_pipeline_time"] for r in grp])
                 diag_runtime_rows.append({
                     "dataset": ds,
                     "budget_ratio": float(q),
@@ -2398,10 +2563,12 @@ def analyze_block_e4_results(
                     "expected_random_retention": grp[0]["expected_random_retention"],
                     "expected_random_rejection": grp[0]["expected_random_rejection"],
                     "actual_new_rf_fit_time_mean": rf_new_a["mean"],
-                    "actual_selection_slicing_overhead_mean": oh_a["mean"],
+                    "actual_new_selection_slicing_overhead_mean": oh_new_a["mean"],
+                    "actual_new_predictor_train_time_mean": trn_new_a["mean"],
                     "historical_source_rf_fit_time_mean": src_rf_a["mean"],
-                    "train_time_mean": trn_a["mean"],
-                    "estimated_standalone_end_to_end_time_mean": e2e_a["mean"],
+                    "historical_source_selector_time_mean": src_sel_a["mean"],
+                    "historical_source_train_time_mean": src_trn_a["mean"],
+                    "estimated_standalone_per_config_pipeline_time_mean": e2e_a["mean"],
                 })
 
     logical_cols = [
@@ -2409,8 +2576,9 @@ def analyze_block_e4_results(
         "source_scientific_cell_key", "source_execution_key", "source_artifact_sha256", "source_ranking_id", "equivalence_status",
         "dataset", "openml_id", "budget_ratio", "budget_tag", "model", "condition", "d0", "dn", "k", "input_dim", "n_params",
         "n_train", "repeat_seed", "split_id", "subset_id", "environment_id", "val_accuracy", "val_macro_f1",
-        "test_accuracy", "test_macro_f1", "test_roc_auc", "actual_new_rf_fit_time", "actual_selection_slicing_overhead",
-        "historical_source_rf_fit_time", "train_time", "estimated_standalone_end_to_end_time",
+        "test_accuracy", "test_macro_f1", "test_roc_auc", "actual_new_rf_fit_time", "actual_new_selection_slicing_overhead",
+        "actual_new_predictor_train_time", "historical_source_rf_fit_time", "historical_source_selector_time",
+        "historical_source_train_time", "estimated_standalone_per_config_pipeline_time",
         "rf_fit_reused", "random_subsets_nested", "selected_original_count", "selected_noise_count",
         "original_retention", "noise_rejection", "expected_random_retention", "expected_random_rejection",
     ]
@@ -2434,20 +2602,27 @@ def analyze_block_e4_results(
     )
     write_csv_atomic(
         safe_summary_dir / "diagnostics_and_runtime_e4.csv",
-        ["dataset", "budget_ratio", "budget_tag", "k", "model", "is_source_reference", "n_records", "retention_mean", "retention_sd", "rejection_mean", "rejection_sd", "expected_random_retention", "expected_random_rejection", "actual_new_rf_fit_time_mean", "actual_selection_slicing_overhead_mean", "historical_source_rf_fit_time_mean", "train_time_mean", "estimated_standalone_end_to_end_time_mean"],
+        ["dataset", "budget_ratio", "budget_tag", "k", "model", "is_source_reference", "n_records", "retention_mean", "retention_sd", "rejection_mean", "rejection_sd", "expected_random_retention", "expected_random_rejection", "actual_new_rf_fit_time_mean", "actual_new_selection_slicing_overhead_mean", "actual_new_predictor_train_time_mean", "historical_source_rf_fit_time_mean", "historical_source_selector_time_mean", "historical_source_train_time_mean", "estimated_standalone_per_config_pipeline_time_mean"],
         diag_runtime_rows,
     )
     write_csv_atomic(safe_summary_dir / "missing_and_conflicts_report.csv", ["issue_type", "file", "detail"], issues)
 
     _plot_e4_figures(summary_e4, paired_rows, diag_runtime_rows, full_mlp_rows, datasets, ratios, safe_figures_dir, len(seeds))
 
-    # Timing sums without double counting historical source RF fit time (count once per unique source_ranking_id)
-    unique_source_rf_time = sum(float(v["source_rf_fit_time"]) for v in audit["rf_rankings"].values())
+    # Timing breakdown without double-counting historical RF or historical Random Selection costs (E4-F5)
     actual_new_rf_time = sum(float(r["actual_new_rf_fit_time"]) for r in clean_new_records)
-    actual_slicing_overhead = sum(float(r["actual_selection_slicing_overhead"]) for r in clean_new_records)
-    actual_new_train_time = sum(float(r["train_time"]) for r in clean_new_records)
-    counterfactual_standalone_time = unique_source_rf_time + actual_slicing_overhead + actual_new_train_time + sum(
-        float(r["train_time"]) for r in anchor_rows if r["model"] in ("rf_filter", "random_selection")
+    actual_new_slicing_overhead = sum(float(r["actual_new_selection_slicing_overhead"]) for r in clean_new_records)
+    actual_new_train_time = sum(float(r["actual_new_predictor_train_time"]) for r in clean_new_records)
+    actual_incremental_total = actual_new_rf_time + actual_new_slicing_overhead + actual_new_train_time
+
+    unique_source_rf_time = sum(float(v["source_rf_fit_time"]) for v in audit["rf_rankings"].values())
+    hist_rand_sel_time = sum(float(r["historical_source_selector_time"]) for r in anchor_rows)
+    hist_50_train_time = sum(float(r["historical_source_train_time"]) for r in anchor_rows)
+    hist_full_mlp_train_time = sum(float(r["train_time"]) for r in full_mlp_rows)
+
+    est_per_config_sum = sum(float(r["estimated_standalone_per_config_pipeline_time"]) for r in logical_budget_rows)
+    est_sweep_with_reuse = (
+        unique_source_rf_time + actual_new_slicing_overhead + hist_rand_sel_time + actual_new_train_time + hist_50_train_time
     )
 
     blocking_issues = [i for i in issues if i["issue_type"] not in E4_NON_BLOCKING_ISSUE_TYPES]
@@ -2482,11 +2657,20 @@ def analyze_block_e4_results(
         "n_blocking_issues": n_blocking,
         "n_issues": len(issues),
         "timing_summary": {
-            "actual_new_rf_fit_seconds": actual_new_rf_time,
-            "actual_selection_slicing_overhead_seconds": actual_slicing_overhead,
-            "actual_new_predictor_train_seconds": actual_new_train_time,
-            "unique_historical_source_rf_fit_seconds_once": unique_source_rf_time,
-            "estimated_standalone_end_to_end_seconds_no_double_count": counterfactual_standalone_time,
+            "actual_incremental_e4_compute": {
+                "actual_new_rf_fit_seconds": actual_new_rf_time,
+                "actual_new_selection_slicing_overhead_seconds": actual_new_slicing_overhead,
+                "actual_new_predictor_train_seconds": actual_new_train_time,
+                "total_actual_incremental_seconds": actual_incremental_total,
+            },
+            "historical_source_compute": {
+                "unique_historical_source_rf_fit_seconds_once": unique_source_rf_time,
+                "historical_source_random_selector_seconds": hist_rand_sel_time,
+                "historical_source_50pct_predictor_train_seconds": hist_50_train_time,
+                "historical_source_full_mlp_train_seconds_separate": hist_full_mlp_train_time,
+            },
+            "estimated_standalone_per_config_sum_seconds": est_per_config_sum,
+            "estimated_full_budget_sweep_with_ranking_reuse_seconds": est_sweep_with_reuse,
         },
         "summary_dir": str(safe_summary_dir),
         "figures_dir": str(safe_figures_dir),

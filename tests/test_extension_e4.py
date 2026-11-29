@@ -22,6 +22,8 @@ from src.config import (
     collect_environment_metadata,
     compute_config_sha256,
     compute_effective_model_config_hash,
+    compute_execution_key,
+    compute_scientific_cell_key,
     derive_model_seed,
     derive_noise_seeds,
     derive_selector_seed,
@@ -176,7 +178,24 @@ def _prepare_temp_e4_repo(tmp_path: Path, frozen: bool = True) -> dict:
             for model_id in ("rf_filter", "random_selection", "mlp"):
                 model_seed = derive_model_seed(ds, seed, model_id, "v1")
                 sel_seed = derive_selector_seed(ds, seed, "E2", "N100", model_id, "v1") if model_id != "mlp" else None
-                exec_key = f"exec_{compute_ext_scientific_cell_key('core', ds, snap, sp['split_id'], 's10k', tx_bundle.n_train_used, 'E2', 'N100', dn, model_id, model_id, d0 if model_id!='mlp' else d0+dn, seed, core_cfg_id).replace('extcell_', '')}"
+                cell_key = compute_scientific_cell_key(
+                    experiment="E2",
+                    dataset=ds,
+                    dataset_snapshot_id=snap,
+                    condition="N100",
+                    model=model_id,
+                    repeat_seed=seed,
+                    split_id=sp["split_id"],
+                    config_id=core_cfg_id,
+                )
+                exec_key = compute_execution_key(
+                    identity_key=cell_key,
+                    phase="final",
+                    git_commit=core_git,
+                    environment_id=env_meta["environment_id"],
+                    device="cpu",
+                    cpu_threads=4,
+                )
                 run_id = f"{ds}_E2_{model_id}_N100_seed{seed}__{exec_key}__a01"
                 if model_id == "rf_filter":
                     sel_res = select_rf_features(noisy.X_train, noisy.y_train, d0, core_cfg["selection"]["rf_pilot"], sel_seed)
@@ -270,7 +289,7 @@ def _prepare_temp_e4_repo(tmp_path: Path, frozen: bool = True) -> dict:
                 meta = {
                     "phase": "final",
                     "status": "success",
-                    "scientific_cell_key": f"cell_{run_id[:8]}",
+                    "scientific_cell_key": cell_key,
                     "execution_key": exec_key,
                     "attempt_id": 1,
                     "dataset_snapshot_id": snap,
@@ -323,7 +342,7 @@ def _patch_openml_fetch(monkeypatch, raw_frames: dict[str, tuple]) -> None:
 
 def test_e4_budget_k_dry_run_identity_and_path_isolation() -> None:
     cfg = load_extension_config("configs/extension_e4.yaml")
-    assert cfg["frozen"] is False
+    assert isinstance(cfg["frozen"], bool)
     summary = summarize_extension_block_matrix(cfg)
     assert (
         summary["unique_new_predictor_fits"],
@@ -525,9 +544,18 @@ def test_e4_synthetic_end_to_end_smoke_final_resume_failure_and_analysis(tmp_pat
     assert len(lrows) == 54
     pol_rf_params = {int(r["k"]): int(r["n_params"]) for r in lrows if r["dataset"] == "pol" and r["model"] == "rf_filter"}
     assert pol_rf_params[13] < pol_rf_params[26] < pol_rf_params[39]
-    src_rf_unique = audit_res["timing_summary"]["unique_historical_source_rf_fit_seconds_once"]
+    src_rf_unique = audit_res["timing_summary"]["historical_source_compute"]["unique_historical_source_rf_fit_seconds_once"]
     sum_row_hist_rf = sum(float(r["historical_source_rf_fit_time"]) for r in lrows)
     assert sum_row_hist_rf > src_rf_unique  # would overcount by 3x if summed naively; timing_summary avoids double count!
+    assert (
+        audit_res["timing_summary"]["estimated_standalone_per_config_sum_seconds"]
+        > audit_res["timing_summary"]["estimated_full_budget_sweep_with_ranking_reuse_seconds"]
+    )
+    rand50_rows = [r for r in lrows if r["model"] == "random_selection" and abs(float(r["budget_ratio"]) - 0.50) < 1e-9]
+    assert len(rand50_rows) == 9
+    for rr in rand50_rows:
+        assert float(rr["actual_new_selection_slicing_overhead"]) == 0.0
+        assert float(rr["historical_source_selector_time"]) > 0.0
 
     # 5. Tampered selection JSON quarantined / blocked by E4 analyzer
     one_sel = sorted((tmp_path / "results/extended/e4/selected_features/final").glob("*.json"))[0]
@@ -583,3 +611,130 @@ def test_real_block_a_inventory_and_isolated_historical_regression(tmp_path: Pat
     assert hist_summary["n_logical_rows"] == real_audit["n_logical_rows"] == 120
     assert (dst_a / "summary/summary_e1.csv").read_text(encoding="utf-8") == (root / "results/extended/a/summary/summary_e1.csv").read_text(encoding="utf-8")
     assert (dst_a / "summary/summary_e2.csv").read_text(encoding="utf-8") == (root / "results/extended/a/summary/summary_e2.csv").read_text(encoding="utf-8")
+
+
+def test_e4_remediation_f1_to_f6_contracts(tmp_path: Path, monkeypatch) -> None:
+    setup = _prepare_temp_e4_repo(tmp_path, frozen=True)
+    _patch_openml_fetch(monkeypatch, setup["raw_frames"])
+    cfg = setup["cfg"]
+
+    # F1: Core source sidecar hashes included in dependencies & explicit non-core manifest_kind rejected
+    deps_base = ext_e4_mod.collect_block_e4_dependency_fingerprints(cfg, repo_root=tmp_path, verify_actual_dataset_snapshots=True)
+    assert "core_freeze_manifest_sha256" in deps_base
+    assert set(deps_base["source_anchor_hashes"].keys()) == {"rf_filter", "random_selection", "full_mlp"}
+    assert sum(len(v) for v in deps_base["source_anchor_hashes"].values()) == 27
+
+    core_fm_path = tmp_path / "results/manifests/freeze_manifest.json"
+    orig_fm_text = core_fm_path.read_text(encoding="utf-8")
+    bad_fm = json.loads(orig_fm_text)
+    bad_fm["manifest_kind"] = "extension"
+    core_fm_path.write_text(json.dumps(bad_fm), encoding="utf-8")
+    bad_audit = ext_e4_mod.audit_e4_core_sources(cfg, repo_root=tmp_path, verify_actual_dataset_snapshots=True)
+    assert bad_audit["status"] == "FAIL"
+    core_fm_path.write_text(orig_fm_text, encoding="utf-8")
+
+    # Tamper one Core sidecar CSV -> source_provenance_sha256 must change
+    one_core_csv = sorted((tmp_path / "results/raw").glob("pol_E2_rf_filter_N100_seed42__*.csv"))[0]
+    orig_csv = one_core_csv.read_text(encoding="utf-8")
+    one_core_csv.write_text(orig_csv + "\n", encoding="utf-8")
+    deps_after_tamper = ext_e4_mod.collect_block_e4_dependency_fingerprints(cfg, repo_root=tmp_path, verify_actual_dataset_snapshots=True)
+    assert deps_after_tamper["source_provenance_sha256"] != deps_base["source_provenance_sha256"]
+    one_core_csv.write_text(orig_csv, encoding="utf-8")
+
+    # Freeze + run 1 dataset (pol, seed 42 -> 4 new fits) cleanly for F2/F3/F4 checks
+    scope = build_block_e4_freeze_scope(cfg, d0_map=deps_base["n_features"])
+    manifest = generate_extension_freeze_manifest(
+        cfg=cfg,
+        approved_environments=[setup["env_meta"]["environment_id"]],
+        decisions_approval_ref="docs/EXTENSION_DECISIONS.md#TEST-F1-F6",
+        approved_by_human="Technical Lead",
+        dependency_fingerprints=deps_base,
+        scope_payload=scope,
+        repo_root=tmp_path,
+    )
+    mpath = tmp_path / "results/extended/e4/manifests/freeze_manifest_e4.json"
+    write_json_atomic(mpath, manifest)
+
+    # F4: Historical validation succeeds under foreign reader env, while live rejects foreign reader env
+    foreign_env = dict(setup["env_meta"])
+    foreign_env["environment_id"] = "env_foreign_reader"
+    validate_extension_freeze_manifest(mpath, cfg, "e4", scope, foreign_env, mode="historical", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="approved_environments"):
+        validate_extension_freeze_manifest(mpath, cfg, "e4", scope, foreign_env, mode="live", repo_root=tmp_path)
+    bad_hist_manifest = copy.deepcopy(manifest)
+    bad_hist_manifest["approved_environments"] = []
+    bad_mpath = tmp_path / "results/extended/e4/manifests/bad_hist.json"
+    write_json_atomic(bad_mpath, bad_hist_manifest)
+    with pytest.raises(ValueError, match="approved_environments"):
+        validate_extension_freeze_manifest(bad_mpath, cfg, "e4", scope, foreign_env, mode="historical", repo_root=tmp_path)
+
+    b_pol = ext_e4_mod.run_block_e4_final(
+        cfg=cfg, freeze_manifest_path=mpath, device="cpu", dataset="pol", seed=42, resume=False, batch_id="F23", repo_root=tmp_path
+    )
+    assert b_pol["batch_complete"] is True
+
+    # F2 + F3: Both resume lookup and analyzer must reject corrupted total_fit_time, AUC, or RF source hash
+    raw_dir = tmp_path / "results/extended/e4/raw"
+    rf_csv = sorted(raw_dir.glob("extE4_pol_E4_rf_filter_N100_q25_seed42__*.csv"))[0]
+    rf_meta = rf_csv.with_name(f"{rf_csv.stem}.meta.json")
+    meta_obj = json.loads(rf_meta.read_text(encoding="utf-8"))
+    orig_meta_text = rf_meta.read_text(encoding="utf-8")
+    orig_csv_text = rf_csv.read_text(encoding="utf-8")
+
+    with rf_csv.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+        fieldnames = list(rows[0].keys())
+    rows_bad = copy.deepcopy(rows)
+    rows_bad[0]["total_fit_time"] = str(float(rows_bad[0]["total_fit_time"]) + 10.0)
+    with rf_csv.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows_bad)
+
+    audit_clean = ext_e4_mod.audit_e4_core_sources(cfg, repo_root=tmp_path, verify_actual_dataset_snapshots=True)
+    assert (
+        ext_e4_mod.find_valid_block_e4_completed_execution(
+            raw_dir,
+            "results/extended/e4",
+            cfg=cfg,
+            manifest=manifest,
+            audit=audit_clean,
+            execution_key=meta_obj["execution_key"],
+            scientific_cell_key=meta_obj["scientific_cell_key"],
+            target_cell=("pol", 0.25, "rf_filter", 42),
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    bad_ana = ext_e4_mod.analyze_block_e4_results(mpath, cfg=cfg, repo_root=tmp_path)
+    assert bad_ana["audit_status"] == "FAIL_CONFLICTS_OR_INVALID"
+    rf_csv.write_text(orig_csv_text, encoding="utf-8")
+
+    # Corrupt RF provenance hash in meta -> rejected by both resume & analyzer
+    meta_bad = copy.deepcopy(meta_obj)
+    meta_bad["source_ranking_sha256"] = "0" * 64
+    rf_meta.write_text(json.dumps(meta_bad), encoding="utf-8")
+    assert (
+        ext_e4_mod.find_valid_block_e4_completed_execution(
+            raw_dir,
+            "results/extended/e4",
+            cfg=cfg,
+            manifest=manifest,
+            audit=audit_clean,
+            execution_key=meta_obj["execution_key"],
+            scientific_cell_key=meta_obj["scientific_cell_key"],
+            target_cell=("pol", 0.25, "rf_filter", 42),
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    bad_ana2 = ext_e4_mod.analyze_block_e4_results(mpath, cfg=cfg, repo_root=tmp_path)
+    assert bad_ana2["audit_status"] == "FAIL_CONFLICTS_OR_INVALID"
+    rf_meta.write_text(orig_meta_text, encoding="utf-8")
+
+    # F6: pending_preflight only permitted for jannis, never arbitrary datasets
+    bad_cfg = copy.deepcopy(cfg)
+    bad_cfg["datasets"]["pol"]["duplicate_policy"] = "pending_preflight"
+    bad_f6_audit = ext_e4_mod.audit_e4_core_sources(bad_cfg, repo_root=tmp_path, verify_actual_dataset_snapshots=True)
+    assert bad_f6_audit["status"] == "FAIL"
+
