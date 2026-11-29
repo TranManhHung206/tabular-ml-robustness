@@ -13,14 +13,24 @@ import pandas as pd
 
 from src.data import fetch_openml_dataset, inspect_dataset
 from src.ext_config import (
+    build_block_a_artifact_inventory,
     build_block_a_freeze_scope,
+    build_block_e4_freeze_scope,
     build_core_artifact_inventory,
     collect_block_a_dependency_fingerprints,
     generate_extension_freeze_manifest,
     load_extension_config,
     resolve_safe_extension_path,
     summarize_extension_block_matrix,
+    verify_block_a_artifact_inventory,
     verify_core_artifact_inventory,
+)
+from src.ext_e4 import (
+    audit_e4_core_sources,
+    build_proposed_freeze_e4_preview,
+    collect_block_e4_dependency_fingerprints,
+    run_block_e4_final,
+    run_block_e4_smoke,
 )
 from src.ext_runner import run_block_a_final, run_block_a_pilot, run_block_a_tuning
 from src.config import collect_environment_metadata
@@ -131,8 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument("--preflight", action="store_true", help="Fetch and inspect new Block A dataset schema/duplicates only.")
     mode_group.add_argument("--core-inventory", action="store_true", help="Build full 7-category SHA-256 inventory of core artifacts.")
     mode_group.add_argument("--verify-core-inventory", action="store_true", help="Verify core artifacts against saved SHA-256 baseline.")
+    mode_group.add_argument("--block-a-inventory", action="store_true", help="Build immutable SHA-256 inventory of Block A artifacts.")
+    mode_group.add_argument("--verify-block-a-inventory", action="store_true", help="Verify Block A artifacts against saved SHA-256 baseline.")
+    mode_group.add_argument("--audit-sources", action="store_true", help="Run EV4.1 read-only Core source equivalence audit (E4).")
+    mode_group.add_argument("--preview-freeze-proposal", action="store_true", help="Write non-authoritative proposed freeze preview (frozen=false).")
     mode_group.add_argument("--tune", action="store_true", help="Run Block A validation-only tuning (pending X2 authorization).")
-    mode_group.add_argument("--pilot", action="store_true", help="Run validation-only extension pilot (pending X2/X3/X4).")
+    mode_group.add_argument("--pilot", action="store_true", help="Run validation-only extension pilot / E4 smoke test.")
     mode_group.add_argument("--benchmark", action="store_true", help="Run X3 validation-only full-data benchmark (pending X3 authorization).")
     mode_group.add_argument("--generate-freeze-manifest", action="store_true", help="Generate block-scoped post-commit freeze manifest.")
     mode_group.add_argument("--final", action="store_true", help="Run authorized block final evaluation (fail-closed).")
@@ -184,6 +198,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 2
 
+    if args.block_a_inventory:
+        target_out = args.out or "results/extended/logs/block_a_artifact_inventory.json"
+        out_path = resolve_safe_extension_path(target_out, "results/extended")
+        inv = (
+            build_block_a_artifact_inventory(external_backup_path=ext_backup)
+            if ext_backup is not None
+            else build_block_a_artifact_inventory()
+        )
+        write_json_atomic(out_path, inv)
+        print(json.dumps({"status": "WROTE", "out": str(out_path), "block_a_file_count": inv["block_a_file_count"], "external_backup": inv["external_backup"]}, indent=2))
+        return 0
+
+    if args.verify_block_a_inventory:
+        base_rel = args.baseline if args.baseline != "results/extended/logs/core_inventory_baseline.json" else "results/extended/logs/block_a_artifact_inventory.json"
+        base_path = resolve_safe_extension_path(base_rel, "results/extended")
+        res = (
+            verify_block_a_artifact_inventory(base_path, external_backup_path=ext_backup)
+            if ext_backup is not None
+            else verify_block_a_artifact_inventory(base_path)
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 2
+
     if not args.block:
         parser.error("--block {a,e3,e4} is required for this mode.")
 
@@ -196,6 +233,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         print(json.dumps(summarize_extension_block_matrix(cfg), indent=2, ensure_ascii=False))
         return 0
+
+    if args.audit_sources:
+        if args.block != "e4":
+            print(f"ERROR: --audit-sources is scoped to block 'e4', got {args.block!r}.", file=sys.stderr)
+            return 2
+        target_out = args.out or f"{cfg['paths']['manifests_dir']}/core_source_equivalence_audit.json"
+        out_path = resolve_safe_extension_path(target_out, str(cfg["paths"]["output_root"]))
+        audit = audit_e4_core_sources(cfg=cfg, verify_actual_dataset_snapshots=True, output_audit_path=out_path)
+        compact_audit = {k: v for k, v in audit.items() if k != "rf_rankings"}
+        compact_audit["rf_ranking_ids"] = {k: v["source_ranking_id"] for k, v in audit["rf_rankings"].items()}
+        compact_audit["audit_manifest_path"] = str(out_path)
+        print(json.dumps(compact_audit, indent=2, ensure_ascii=False))
+        return 0 if audit["status"] == "PASS" else 2
+
+    if args.preview_freeze_proposal:
+        if args.block != "e4":
+            print(f"ERROR: --preview-freeze-proposal is only implemented for block 'e4', got {args.block!r}.", file=sys.stderr)
+            return 2
+        try:
+            out_p = build_proposed_freeze_e4_preview(cfg=cfg, out_path=args.out)
+            print(json.dumps({"status": "WROTE_PROPOSAL_PREVIEW", "out": str(out_p), "frozen": cfg["frozen"]}, indent=2))
+            return 0
+        except Exception as exc:
+            print(f"ERROR: Proposed freeze preview failed: {exc}", file=sys.stderr)
+            return 2
 
     if args.preflight:
         if not args.dataset:
@@ -213,16 +275,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.pilot:
-        if args.block != "a":
-            print(f"ERROR: --pilot for block {args.block!r} is not authorized.", file=sys.stderr)
-            return 2
-        if not args.dataset or args.seed is None:
-            parser.error("--pilot requires --dataset <name> and --seed <int>.")
-        run_block_a_pilot(args.dataset, int(args.seed), str(args.device), cfg)
-        return 0
+        if args.block == "a":
+            if not args.dataset or args.seed is None:
+                parser.error("--pilot requires --dataset <name> and --seed <int>.")
+            run_block_a_pilot(args.dataset, int(args.seed), str(args.device), cfg)
+            return 0
+        if args.block == "e4":
+            smoke_ds = args.dataset or "pol"
+            smoke_seed = int(args.seed if args.seed is not None else 42)
+            out = run_block_e4_smoke(cfg=cfg, dataset_name=smoke_ds, repeat_seed=smoke_seed, device=str(args.device))
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 0
+        print(f"ERROR: --pilot for block {args.block!r} is not authorized.", file=sys.stderr)
+        return 2
 
     if args.generate_freeze_manifest:
-        if args.block != "a":
+        if args.block not in ("a", "e4"):
             print(
                 f"ERROR: --generate-freeze-manifest for block {args.block!r} is not implemented/authorized yet.",
                 file=sys.stderr,
@@ -234,8 +302,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cpu_threads=int(cfg["execution"]["cpu_threads"]),
             )
             approved_envs = list(cfg["execution"].get("approved_environments", [])) or [env_meta["environment_id"]]
-            scope = build_block_a_freeze_scope(cfg)
-            deps = collect_block_a_dependency_fingerprints(cfg)
+            if args.block == "a":
+                scope = build_block_a_freeze_scope(cfg)
+                deps = collect_block_a_dependency_fingerprints(cfg)
+                default_out = f"{cfg['paths']['manifests_dir']}/freeze_manifest_a.json"
+            else:
+                deps = collect_block_e4_dependency_fingerprints(cfg)
+                scope = build_block_e4_freeze_scope(cfg, d0_map=deps["n_features"])
+                default_out = f"{cfg['paths']['manifests_dir']}/freeze_manifest_e4.json"
             manifest = generate_extension_freeze_manifest(
                 cfg=cfg,
                 approved_environments=approved_envs,
@@ -244,17 +318,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dependency_fingerprints=deps,
                 scope_payload=scope,
             )
-            target_out = args.out or f"{cfg['paths']['manifests_dir']}/freeze_manifest_a.json"
+            target_out = args.out or default_out
             out_path = resolve_safe_extension_path(target_out, str(cfg["paths"]["output_root"]))
             write_json_atomic(out_path, manifest)
             print(json.dumps({"status": "WROTE_FREEZE_MANIFEST", "out": str(out_path), "config_id": manifest["config_id"]}, indent=2))
             return 0
         except Exception as exc:
-            print(f"ERROR: Block A freeze manifest generation blocked: {exc}", file=sys.stderr)
+            print(f"ERROR: Block {args.block.upper()} freeze manifest generation blocked: {exc}", file=sys.stderr)
             return 2
 
     if args.final:
-        if args.block != "a":
+        if args.block not in ("a", "e4"):
             print(
                 f"ERROR: Block {args.block!r} final evaluation is blocked (requires block-specific implementation & freeze authorization).",
                 file=sys.stderr,
@@ -267,7 +341,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.seeds is not None:
             parsed_seeds = [int(x.strip()) for x in str(args.seeds).split(",") if x.strip()]
         try:
-            batch_out = run_block_a_final(
+            runner_fn = run_block_a_final if args.block == "a" else run_block_e4_final
+            batch_out = runner_fn(
                 cfg=cfg,
                 freeze_manifest_path=Path(args.freeze_manifest),
                 device=str(args.device),
@@ -283,13 +358,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(batch_out["summary"], indent=2, ensure_ascii=False))
             if not batch_out["batch_complete"]:
                 print(
-                    f"ERROR: Block A final batch incomplete: failed_or_incomplete_cells={batch_out['summary']['failed_or_incomplete_cells']}.",
+                    f"ERROR: Block {args.block.upper()} final batch incomplete: failed_or_incomplete_cells={batch_out['summary']['failed_or_incomplete_cells']}.",
                     file=sys.stderr,
                 )
                 return 1
             return 0
         except Exception as exc:
-            print(f"ERROR: Block A final evaluation blocked: {exc}", file=sys.stderr)
+            print(f"ERROR: Block {args.block.upper()} final evaluation blocked: {exc}", file=sys.stderr)
             return 2
 
     print(

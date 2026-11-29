@@ -701,6 +701,54 @@ def build_block_a_freeze_scope(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def compute_subset_id(train_used_original_row_ids: list[int] | tuple[int, ...] | np.ndarray) -> str:
+    """Compute canonical subset_id from ordered original training row IDs."""
+    ordered = [int(x) for x in train_used_original_row_ids]
+    return f"sub_{compute_canonical_hash(ordered, length=12)}"
+
+
+def build_block_e4_freeze_scope(
+    cfg: dict[str, Any],
+    d0_map: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build exact approved Block E4 freeze scope, per-dataset feature budgets, and matrix counts."""
+    if cfg.get("study") != "extended" or cfg.get("study_block") != "e4":
+        raise ValueError(f"Expected Block E4 config, got study_block={cfg.get('study_block')!r}.")
+    summary = summarize_extension_block_matrix(cfg)
+    datasets = list(summary["datasets"])
+    repeat_seeds = [int(s) for s in summary["repeat_seeds"]]
+    budget_ratios = [float(r) for r in summary["budget_ratios"]]
+    new_budget_ratios = [float(r) for r in summary["new_budget_ratios"]]
+    anchor_ratio = float(cfg["e4"]["anchor_budget_ratio"])
+    expected_k_by_dataset: dict[str, dict[str, int]] = {}
+    if d0_map is not None:
+        for ds in datasets:
+            d0 = int(d0_map[ds])
+            total_dim = 2 * d0
+            expected_k_by_dataset[ds] = {
+                f"q{int(round(r * 100)):02d}": min(total_dim, max(1, int(math.ceil(r * total_dim))))
+                for r in budget_ratios
+            }
+    scope: dict[str, Any] = {
+        "datasets": datasets,
+        "condition": str(cfg["e4"]["condition"]),
+        "budget_ratios": budget_ratios,
+        "new_budget_ratios": new_budget_ratios,
+        "anchor_budget_ratio": anchor_ratio,
+        "models": list(cfg["e4"]["models"]),
+        "repeat_seeds": repeat_seeds,
+        "expected_new_unique_predictor_fits": int(summary["unique_new_predictor_fits"]),
+        "expected_new_rf_selector_fits": int(summary["new_rf_selector_fits"]),
+        "expected_new_selected_feature_jsons": int(summary["new_selected_feature_json"]),
+        "expected_source_core_50pct_anchors": int(summary["source_core_budget_references"]),
+        "expected_logical_budget_rows": int(summary["logical_budget_rows_e4_view"]),
+        "expected_source_core_full_mlp_references": int(summary["source_core_mlp_references_separate"]),
+    }
+    if expected_k_by_dataset:
+        scope["expected_k_by_dataset"] = expected_k_by_dataset
+    return scope
+
+
 def to_repo_relative_posix(path: Path, repo_root: Path | None = None) -> str:
     """Convert an isolated output path inside repo_root into a portable repository-relative POSIX string (F5)."""
     root = (repo_root or Path.cwd()).resolve()
@@ -1048,4 +1096,132 @@ def collect_block_a_dependency_fingerprints(
         "n_features": n_features,
         "duplicate_policies": duplicate_policies,
         "selected_model_config_hashes": selected_hashes,
+    }
+
+
+DEFAULT_EXTERNAL_BLOCK_A_BACKUP_FILENAME = "CS114_ML_Extension_BlockA_Handoff_extcfg_a_98b1bcf43bca.zip"
+
+BLOCK_A_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
+    ("block_a_raw", "results/extended/a/raw"),
+    ("block_a_selected_features", "results/extended/a/selected_features"),
+    ("block_a_tuning", "results/extended/a/tuning"),
+    ("block_a_pilot", "results/extended/a/pilot"),
+    ("block_a_manifests", "results/extended/a/manifests"),
+    ("block_a_logs", "results/extended/a/logs"),
+    ("block_a_summary", "results/extended/a/summary"),
+    ("block_a_figures", "results/extended/a/figures"),
+    ("block_a_handoff", "results/extended/a/handoff"),
+)
+
+
+def resolve_default_external_block_a_backup(repo_root: Path | None = None) -> Path | None:
+    """Resolve optional sibling/env Block A external backup ZIP path without hardcoding host paths."""
+    env_override = os.environ.get("CS114_BLOCK_A_BACKUP_ZIP", "").strip()
+    if env_override:
+        return Path(env_override)
+    root = (repo_root or Path.cwd()).resolve()
+    candidate = root.parent / f"{root.name}_extension_backup" / DEFAULT_EXTERNAL_BLOCK_A_BACKUP_FILENAME
+    return candidate if candidate.exists() else None
+
+
+def build_block_a_artifact_inventory(
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Compute immutable SHA-256 inventory across configs/extension_a.yaml, all Block A outputs, and external backup."""
+    root = (repo_root or Path.cwd()).resolve()
+    entries: dict[str, dict[str, Any]] = {}
+
+    cfg_path = root / "configs" / "extension_a.yaml"
+    if cfg_path.exists():
+        entries["configs/extension_a.yaml"] = {
+            "category": "block_a_config",
+            "size_bytes": cfg_path.stat().st_size,
+            "sha256": _sha256_file(cfg_path),
+        }
+
+    for cat, rel_dir in BLOCK_A_INVENTORY_DIRS:
+        dir_path = root / rel_dir
+        if not dir_path.exists():
+            continue
+        for fp in sorted(dir_path.rglob("*")):
+            if fp.is_file():
+                rel_key = fp.relative_to(root).as_posix()
+                entries[rel_key] = {
+                    "category": cat,
+                    "size_bytes": fp.stat().st_size,
+                    "sha256": _sha256_file(fp),
+                }
+
+    resolved_ext: Path | None = (
+        resolve_default_external_block_a_backup(repo_root=root)
+        if external_backup_path is _AUTO_EXTERNAL_BACKUP
+        else external_backup_path
+    )
+    external_entry: dict[str, Any] | None = None
+    if resolved_ext is not None and resolved_ext.exists():
+        external_entry = {
+            "path": str(resolved_ext),
+            "size_bytes": resolved_ext.stat().st_size,
+            "sha256": _sha256_file(resolved_ext),
+        }
+
+    return {
+        "inventory_version": "1.0",
+        "study": "extended",
+        "study_block": "a",
+        "tracked_dirs": [d for _, d in BLOCK_A_INVENTORY_DIRS],
+        "block_a_file_count": len(entries),
+        "files": entries,
+        "external_backup": external_entry,
+    }
+
+
+def verify_block_a_artifact_inventory(
+    baseline_path: Path,
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Verify read-only Block A artifacts and external backup against saved SHA-256 inventory."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if external_backup_path is _AUTO_EXTERNAL_BACKUP:
+        ext_arg = resolve_default_external_block_a_backup(repo_root=repo_root)
+        if ext_arg is None and baseline.get("external_backup"):
+            ext_arg = Path(baseline["external_backup"]["path"])
+    else:
+        ext_arg = external_backup_path
+
+    current = build_block_a_artifact_inventory(
+        repo_root=repo_root,
+        external_backup_path=ext_arg,
+    )
+    base_files = baseline.get("files", {})
+    cur_files = current.get("files", {})
+
+    missing = sorted(k for k in base_files if k not in cur_files)
+    added = sorted(k for k in cur_files if k not in base_files)
+    modified = sorted(
+        k
+        for k in base_files
+        if k in cur_files and base_files[k]["sha256"] != cur_files[k]["sha256"]
+    )
+
+    ext_mismatch = False
+    base_ext = baseline.get("external_backup")
+    cur_ext = current.get("external_backup")
+    if base_ext is not None:
+        if cur_ext is None or base_ext["sha256"] != cur_ext["sha256"]:
+            ext_mismatch = True
+
+    ok = not missing and not added and not modified and not ext_mismatch
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "inventory_version": baseline.get("inventory_version", "1.0"),
+        "study_block": "a",
+        "baseline_count": len(base_files),
+        "current_count": len(cur_files),
+        "modified": modified,
+        "missing": missing,
+        "added_block_a_files": added,
+        "external_backup_ok": not ext_mismatch,
     }

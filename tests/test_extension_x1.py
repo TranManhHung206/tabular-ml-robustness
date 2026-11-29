@@ -240,7 +240,7 @@ def test_x1_three_block_configs_dry_run_counts_and_cli_fail_closed() -> None:
     cfg_e3 = load_extension_config("configs/extension_e3.yaml")
     cfg_e4 = load_extension_config("configs/extension_e4.yaml")
 
-    assert cfg_a["frozen"] is False and cfg_e3["frozen"] is False and cfg_e4["frozen"] is False
+    assert cfg_a["frozen"] is True and cfg_e3["frozen"] is False and cfg_e4["frozen"] is False
     sa = summarize_extension_block_matrix(cfg_a)
     se3 = summarize_extension_block_matrix(cfg_e3)
     se4 = summarize_extension_block_matrix(cfg_e4)
