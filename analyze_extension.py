@@ -33,6 +33,7 @@ from src.ext_config import (
     validate_extension_freeze_manifest,
     validate_selection_artifact_payload,
 )
+from src.ext_e3 import analyze_block_e3_results
 from src.ext_e4 import analyze_block_e4_results
 from src.feature_selection import compute_k
 from src.metrics import aggregate_mean_sd, compute_paired_deltas, compute_robustness_drops
@@ -964,12 +965,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.block not in ("a", "e4"):
-        print(f"ERROR: Analyzer for block {args.block!r} is not implemented yet.", file=sys.stderr)
-        return 2
     cfg_path = Path(args.config) if args.config else Path(f"configs/extension_{args.block}.yaml")
     cfg = load_extension_config(cfg_path)
-    analyzer_fn = analyze_block_a_results if args.block == "a" else analyze_block_e4_results
+    if args.block == "a":
+        analyzer_fn = analyze_block_a_results
+    elif args.block == "e3":
+        analyzer_fn = analyze_block_e3_results
+    else:
+        analyzer_fn = analyze_block_e4_results
     summary = analyzer_fn(
         freeze_manifest_path=Path(args.freeze_manifest),
         cfg=cfg,

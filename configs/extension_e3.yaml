@@ -67,6 +67,17 @@ e3:
       model: "rf_filter"
       repeat_seed: 42
 
+split:
+  train_frac: 0.70
+  val_frac: 0.15
+  test_frac: 0.15
+  train_cap: 10000
+  split_seed: 42
+  subsample_seed: 43
+  missing_policy: "none"
+  constant_policy: "none"
+  duplicate_policy: "per_dataset"
+
 preprocessing:
   method: "quantile_normal"
   output_distribution: "normal"

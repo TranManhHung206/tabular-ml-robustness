@@ -15,6 +15,8 @@ from src.data import fetch_openml_dataset, inspect_dataset
 from src.ext_config import (
     build_block_a_artifact_inventory,
     build_block_a_freeze_scope,
+    build_block_e3_artifact_inventory,
+    build_block_e3_freeze_scope,
     build_block_e4_artifact_inventory,
     build_block_e4_freeze_scope,
     build_core_artifact_inventory,
@@ -24,8 +26,16 @@ from src.ext_config import (
     resolve_safe_extension_path,
     summarize_extension_block_matrix,
     verify_block_a_artifact_inventory,
+    verify_block_e3_artifact_inventory,
     verify_block_e4_artifact_inventory,
     verify_core_artifact_inventory,
+)
+from src.ext_e3 import (
+    audit_e3_core_10k_sources,
+    build_proposed_freeze_e3_preview,
+    collect_block_e3_dependency_fingerprints,
+    run_block_e3_benchmark,
+    run_block_e3_final,
 )
 from src.ext_e4 import (
     audit_e4_core_sources,
@@ -147,7 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument("--verify-block-a-inventory", action="store_true", help="Verify Block A artifacts against saved SHA-256 baseline.")
     mode_group.add_argument("--block-e4-inventory", action="store_true", help="Build immutable SHA-256 inventory of Block E4 artifacts.")
     mode_group.add_argument("--verify-block-e4-inventory", action="store_true", help="Verify Block E4 artifacts against saved SHA-256 baseline.")
-    mode_group.add_argument("--audit-sources", action="store_true", help="Run EV4.1 read-only Core source equivalence audit (E4).")
+    mode_group.add_argument("--block-e3-inventory", action="store_true", help="Build immutable SHA-256 inventory of Block E3 artifacts.")
+    mode_group.add_argument("--verify-block-e3-inventory", action="store_true", help="Verify Block E3 artifacts against saved SHA-256 baseline.")
+    mode_group.add_argument("--audit-sources", action="store_true", help="Run read-only Core source equivalence audit (E3/E4).")
     mode_group.add_argument("--preview-freeze-proposal", action="store_true", help="Write non-authoritative proposed freeze preview (frozen=false).")
     mode_group.add_argument("--tune", action="store_true", help="Run Block A validation-only tuning (pending X2 authorization).")
     mode_group.add_argument("--pilot", action="store_true", help="Run validation-only extension pilot / E4 smoke test.")
@@ -158,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--block", default=None, choices=("a", "e3", "e4"), help="Extension block ID (required for block operations).")
     parser.add_argument("--config", default=None, help="Path to block YAML config (defaults to configs/extension_<block>.yaml).")
     parser.add_argument("--dataset", default=None, help="Target dataset name.")
+    parser.add_argument("--size", default=None, help="Target E3 subset size label (e.g., 5k, full).")
     parser.add_argument("--seed", type=int, default=None, help="Single repeat seed (e.g., 42, 21, 84).")
     parser.add_argument("--seeds", default=None, help="Comma-separated repeat seeds for authorized batch (e.g., 21,84).")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"), help="Compute device.")
@@ -248,6 +261,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 2
 
+    if args.block_e3_inventory:
+        target_out = args.out or "results/extended/logs/block_e3_artifact_inventory.json"
+        out_path = resolve_safe_extension_path(target_out, "results/extended")
+        inv = (
+            build_block_e3_artifact_inventory(external_backup_path=ext_backup)
+            if ext_backup is not None
+            else build_block_e3_artifact_inventory()
+        )
+        write_json_atomic(out_path, inv)
+        print(json.dumps({"status": "WROTE", "out": str(out_path), "block_e3_file_count": inv["block_e3_file_count"], "external_backup": inv["external_backup"]}, indent=2))
+        return 0
+
+    if args.verify_block_e3_inventory:
+        base_rel = args.baseline if args.baseline != "results/extended/logs/core_inventory_baseline.json" else "results/extended/logs/block_e3_artifact_inventory.json"
+        base_path = resolve_safe_extension_path(base_rel, "results/extended")
+        res = (
+            verify_block_e3_artifact_inventory(base_path, external_backup_path=ext_backup)
+            if ext_backup is not None
+            else verify_block_e3_artifact_inventory(base_path)
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 2
+
     if not args.block:
         parser.error("--block {a,e3,e4} is required for this mode.")
 
@@ -262,28 +298,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.audit_sources:
-        if args.block != "e4":
-            print(f"ERROR: --audit-sources is scoped to block 'e4', got {args.block!r}.", file=sys.stderr)
-            return 2
-        target_out = args.out or f"{cfg['paths']['manifests_dir']}/core_source_equivalence_audit.json"
-        out_path = resolve_safe_extension_path(target_out, str(cfg["paths"]["output_root"]))
-        audit = audit_e4_core_sources(cfg=cfg, verify_actual_dataset_snapshots=True, output_audit_path=out_path)
-        compact_audit = {k: v for k, v in audit.items() if k != "rf_rankings"}
-        compact_audit["rf_ranking_ids"] = {k: v["source_ranking_id"] for k, v in audit["rf_rankings"].items()}
-        compact_audit["audit_manifest_path"] = str(out_path)
-        print(json.dumps(compact_audit, indent=2, ensure_ascii=False))
-        return 0 if audit["status"] == "PASS" else 2
+        if args.block == "e4":
+            target_out = args.out or f"{cfg['paths']['manifests_dir']}/core_source_equivalence_audit.json"
+            out_path = resolve_safe_extension_path(target_out, str(cfg["paths"]["output_root"]))
+            audit = audit_e4_core_sources(cfg=cfg, verify_actual_dataset_snapshots=True, output_audit_path=out_path)
+            compact_audit = {k: v for k, v in audit.items() if k != "rf_rankings"}
+            compact_audit["rf_ranking_ids"] = {k: v["source_ranking_id"] for k, v in audit["rf_rankings"].items()}
+            compact_audit["audit_manifest_path"] = str(out_path)
+            print(json.dumps(compact_audit, indent=2, ensure_ascii=False))
+            return 0 if audit["status"] == "PASS" else 2
+        if args.block == "e3":
+            out_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], str(cfg["paths"]["output_root"]))
+            audit = audit_e3_core_10k_sources(cfg=cfg, include_test_noise_check=False, output_dir=out_dir)
+            compact_e3 = {
+                k: v
+                for k, v in audit.items()
+                if k not in ("unique_10k_records", "alias_10k_records")
+            }
+            compact_e3["audit_manifest_path"] = str(out_dir / "core_10k_source_equivalence_audit.json")
+            print(json.dumps(compact_e3, indent=2, ensure_ascii=False))
+            return 0 if audit["status"] == "PASS" else 2
+        print(f"ERROR: --audit-sources is scoped to blocks e3/e4, got {args.block!r}.", file=sys.stderr)
+        return 2
 
     if args.preview_freeze_proposal:
-        if args.block != "e4":
-            print(f"ERROR: --preview-freeze-proposal is only implemented for block 'e4', got {args.block!r}.", file=sys.stderr)
+        if args.block == "e4":
+            try:
+                out_p = build_proposed_freeze_e4_preview(cfg=cfg, out_path=args.out)
+                print(json.dumps({"status": "WROTE_PROPOSAL_PREVIEW", "out": str(out_p), "frozen": cfg["frozen"]}, indent=2))
+                return 0
+            except Exception as exc:
+                print(f"ERROR: Proposed freeze preview failed: {exc}", file=sys.stderr)
+                return 2
+        if args.block == "e3":
+            try:
+                out_p = build_proposed_freeze_e3_preview(cfg=cfg, out_path=args.out)
+                print(json.dumps({"status": "WROTE_PROPOSAL_PREVIEW", "out": str(out_p), "frozen": cfg["frozen"]}, indent=2))
+                return 0
+            except Exception as exc:
+                print(f"ERROR: Proposed E3 freeze preview failed: {exc}", file=sys.stderr)
+                return 2
+        print(f"ERROR: --preview-freeze-proposal is only implemented for blocks e3/e4, got {args.block!r}.", file=sys.stderr)
+        return 2
+
+    if args.benchmark:
+        if args.block != "e3":
+            print(f"ERROR: --benchmark is scoped to block 'e3', got {args.block!r}.", file=sys.stderr)
             return 2
         try:
-            out_p = build_proposed_freeze_e4_preview(cfg=cfg, out_path=args.out)
-            print(json.dumps({"status": "WROTE_PROPOSAL_PREVIEW", "out": str(out_p), "frozen": cfg["frozen"]}, indent=2))
+            bench = run_block_e3_benchmark(cfg=cfg, device=str(args.device))
+            print(json.dumps(bench, indent=2, ensure_ascii=False))
             return 0
         except Exception as exc:
-            print(f"ERROR: Proposed freeze preview failed: {exc}", file=sys.stderr)
+            print(f"ERROR: Block E3 benchmark failed: {exc}", file=sys.stderr)
             return 2
 
     if args.preflight:
@@ -317,12 +384,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.generate_freeze_manifest:
-        if args.block not in ("a", "e4"):
-            print(
-                f"ERROR: --generate-freeze-manifest for block {args.block!r} is not implemented/authorized yet.",
-                file=sys.stderr,
-            )
-            return 2
         try:
             env_meta = collect_environment_metadata(
                 device=str(args.device),
@@ -333,6 +394,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scope = build_block_a_freeze_scope(cfg)
                 deps = collect_block_a_dependency_fingerprints(cfg)
                 default_out = f"{cfg['paths']['manifests_dir']}/freeze_manifest_a.json"
+            elif args.block == "e3":
+                deps = collect_block_e3_dependency_fingerprints(cfg)
+                scope = build_block_e3_freeze_scope(cfg, subset_counts_by_dataset=deps["subset_counts"])
+                default_out = f"{cfg['paths']['manifests_dir']}/freeze_manifest_e3.json"
             else:
                 deps = collect_block_e4_dependency_fingerprints(cfg)
                 scope = build_block_e4_freeze_scope(cfg, d0_map=deps["n_features"])
@@ -355,12 +420,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     if args.final:
-        if args.block not in ("a", "e4"):
-            print(
-                f"ERROR: Block {args.block!r} final evaluation is blocked (requires block-specific implementation & freeze authorization).",
-                file=sys.stderr,
-            )
-            return 2
         if not args.freeze_manifest:
             print("ERROR: --final requires --freeze-manifest <path> (fail-closed).", file=sys.stderr)
             return 2
@@ -368,20 +427,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.seeds is not None:
             parsed_seeds = [int(x.strip()) for x in str(args.seeds).split(",") if x.strip()]
         try:
-            runner_fn = run_block_a_final if args.block == "a" else run_block_e4_final
-            batch_out = runner_fn(
-                cfg=cfg,
-                freeze_manifest_path=Path(args.freeze_manifest),
-                device=str(args.device),
-                dataset=args.dataset,
-                seed=args.seed,
-                seeds=parsed_seeds,
-                run_all=bool(args.all),
-                resume=bool(args.resume),
-                validation_mode="live",
-                batch_id=str(args.batch_id) or None,
-                batch_auth_ref=str(args.batch_auth_ref) or None,
-            )
+            final_kwargs: dict[str, Any] = {
+                "cfg": cfg,
+                "freeze_manifest_path": Path(args.freeze_manifest),
+                "device": str(args.device),
+                "dataset": args.dataset,
+                "seed": args.seed,
+                "seeds": parsed_seeds,
+                "run_all": bool(args.all),
+                "resume": bool(args.resume),
+                "validation_mode": "live",
+                "batch_id": str(args.batch_id) or None,
+                "batch_auth_ref": str(args.batch_auth_ref) or None,
+            }
+            if args.block == "a":
+                batch_out = run_block_a_final(**final_kwargs)
+            elif args.block == "e3":
+                final_kwargs["size"] = args.size
+                batch_out = run_block_e3_final(**final_kwargs)
+            else:
+                batch_out = run_block_e4_final(**final_kwargs)
             print(json.dumps(batch_out["summary"], indent=2, ensure_ascii=False))
             if not batch_out["batch_complete"]:
                 print(

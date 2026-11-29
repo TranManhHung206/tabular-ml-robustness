@@ -628,7 +628,9 @@ def summarize_extension_block_matrix(cfg: dict[str, Any]) -> dict[str, Any]:
         unique_predictors = n_ds * len(new_sizes) * n_repeats * 6
         rf_fits = n_ds * len(new_sizes) * n_repeats * 1
         new_aliases = n_ds * len(new_sizes) * n_repeats * 2
-        anchor_refs = n_ds * 1 * n_repeats * 8  # 6 unique + 2 N0 aliases from core 10k E2 N0/N100
+        anchor_unique = n_ds * 1 * n_repeats * 6
+        anchor_aliases = n_ds * 1 * n_repeats * 2
+        anchor_refs = anchor_unique + anchor_aliases  # 6 unique + 2 N0 aliases from core 10k E2 N0/N100
         return {
             "study": "extended",
             "study_block": "e3",
@@ -640,8 +642,11 @@ def summarize_extension_block_matrix(cfg: dict[str, Any]) -> dict[str, Any]:
             "new_rf_selector_fits": rf_fits,
             "new_selected_feature_json": n_ds * len(new_sizes) * n_repeats * 2,
             "new_alias_rows": new_aliases,
+            "source_core_unique_references": anchor_unique,
+            "source_core_alias_references": anchor_aliases,
             "source_core_references": anchor_refs,
             "logical_result_rows_e3_view": unique_predictors + new_aliases + anchor_refs,
+            "new_tuning_fits": 0,
             "benchmark_validation_only_runs": len(cfg["e3"].get("benchmark_validation_only_runs", [])),
             "fallback_if_10k_anchor_fails": {
                 "extra_unique_predictor_fits": n_ds * n_repeats * 6,
@@ -748,6 +753,43 @@ def build_block_e4_freeze_scope(
     }
     if expected_k_by_dataset:
         scope["expected_k_by_dataset"] = expected_k_by_dataset
+    return scope
+
+
+def build_block_e3_freeze_scope(
+    cfg: dict[str, Any],
+    subset_counts_by_dataset: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
+    """Build exact approved Block E3 freeze scope, subset sizes, and matrix counts."""
+    if cfg.get("study") != "extended" or cfg.get("study_block") != "e3":
+        raise ValueError(f"Expected Block E3 config, got study_block={cfg.get('study_block')!r}.")
+    summary = summarize_extension_block_matrix(cfg)
+    anchor_sizes = [str(s["label"]) for s in cfg["e3"]["sizes"] if s.get("is_anchor", False)]
+    if len(anchor_sizes) != 1:
+        raise ValueError(f"Block E3 requires exactly one anchor size, got {anchor_sizes}.")
+    scope: dict[str, Any] = {
+        "datasets": list(summary["datasets"]),
+        "sizes": list(summary["sizes"]),
+        "new_sizes": list(summary["new_sizes"]),
+        "anchor_size": anchor_sizes[0],
+        "conditions": list(cfg["e3"]["conditions"]),
+        "models": list(cfg["models"]["canonical_ids"]),
+        "repeat_seeds": [int(s) for s in summary["repeat_seeds"]],
+        "expected_new_unique_predictor_fits": int(summary["unique_new_predictor_fits"]),
+        "expected_new_rf_selector_fits": int(summary["new_rf_selector_fits"]),
+        "expected_new_selected_feature_jsons": int(summary["new_selected_feature_json"]),
+        "expected_new_alias_rows": int(summary["new_alias_rows"]),
+        "expected_source_core_unique_references": int(summary["source_core_unique_references"]),
+        "expected_source_core_alias_references": int(summary["source_core_alias_references"]),
+        "expected_source_core_logical_references": int(summary["source_core_references"]),
+        "expected_logical_rows": int(summary["logical_result_rows_e3_view"]),
+        "expected_new_tuning_fits": int(summary["new_tuning_fits"]),
+    }
+    if subset_counts_by_dataset is not None:
+        scope["expected_n_train_by_dataset_size"] = {
+            ds: {sz: int(cnt) for sz, cnt in sz_map.items()}
+            for ds, sz_map in subset_counts_by_dataset.items()
+        }
     return scope
 
 
@@ -1364,5 +1406,144 @@ def verify_block_e4_artifact_inventory(
         "modified": modified,
         "missing": missing,
         "added_block_e4_files": added,
+        "external_backup_ok": not ext_mismatch,
+    }
+
+
+BLOCK_E3_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
+    ("block_e3_raw", "results/extended/e3/raw"),
+    ("block_e3_selected_features", "results/extended/e3/selected_features"),
+    ("block_e3_pilot", "results/extended/e3/pilot"),
+    ("block_e3_manifests", "results/extended/e3/manifests"),
+    ("block_e3_logs", "results/extended/e3/logs"),
+    ("block_e3_summary", "results/extended/e3/summary"),
+    ("block_e3_figures", "results/extended/e3/figures"),
+    ("block_e3_handoff", "results/extended/e3/handoff"),
+)
+
+
+def resolve_default_external_block_e3_backup(
+    config_id: str | None = None,
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Resolve optional sibling/env Block E3 external backup ZIP path without hardcoding host paths."""
+    env_override = os.environ.get("CS114_BLOCK_E3_BACKUP_ZIP", "").strip()
+    if env_override:
+        return Path(env_override)
+    root = (repo_root or Path.cwd()).resolve()
+    ext_dir = root.parent / f"{root.name}_extension_backup"
+    if not ext_dir.exists():
+        return None
+    if config_id:
+        exact = ext_dir / f"CS114_ML_Extension_E3_Handoff_{config_id}.zip"
+        return exact if exact.exists() else None
+    matches = sorted(ext_dir.glob("CS114_ML_Extension_E3_Handoff_*.zip"))
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_block_e3_artifact_inventory(
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Compute immutable SHA-256 inventory across configs/extension_e3.yaml, all Block E3 outputs, and external backup."""
+    root = (repo_root or Path.cwd()).resolve()
+    entries: dict[str, dict[str, Any]] = {}
+
+    cfg_path = root / "configs" / "extension_e3.yaml"
+    config_id: str | None = None
+    if cfg_path.exists():
+        cfg_obj = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg_obj, dict):
+            config_id = f"extcfg_e3_{compute_config_sha256(cfg_obj)[:12]}"
+        entries["configs/extension_e3.yaml"] = {
+            "category": "block_e3_config",
+            "size_bytes": cfg_path.stat().st_size,
+            "sha256": _sha256_file(cfg_path),
+        }
+
+    for cat, rel_dir in BLOCK_E3_INVENTORY_DIRS:
+        dir_path = root / rel_dir
+        if not dir_path.exists():
+            continue
+        for fp in sorted(dir_path.rglob("*")):
+            if fp.is_file():
+                rel_key = fp.relative_to(root).as_posix()
+                entries[rel_key] = {
+                    "category": cat,
+                    "size_bytes": fp.stat().st_size,
+                    "sha256": _sha256_file(fp),
+                }
+
+    resolved_ext: Path | None = (
+        resolve_default_external_block_e3_backup(config_id=config_id, repo_root=root)
+        if external_backup_path is _AUTO_EXTERNAL_BACKUP
+        else external_backup_path
+    )
+    external_entry: dict[str, Any] | None = None
+    if resolved_ext is not None and resolved_ext.exists():
+        external_entry = {
+            "path": str(resolved_ext),
+            "size_bytes": resolved_ext.stat().st_size,
+            "sha256": _sha256_file(resolved_ext),
+        }
+
+    return {
+        "inventory_version": "1.0",
+        "study": "extended",
+        "study_block": "e3",
+        "config_id": config_id,
+        "tracked_dirs": [d for _, d in BLOCK_E3_INVENTORY_DIRS],
+        "block_e3_file_count": len(entries),
+        "files": entries,
+        "external_backup": external_entry,
+    }
+
+
+def verify_block_e3_artifact_inventory(
+    baseline_path: Path,
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Verify read-only Block E3 artifacts and external backup against saved SHA-256 inventory."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if external_backup_path is _AUTO_EXTERNAL_BACKUP:
+        ext_arg = resolve_default_external_block_e3_backup(config_id=baseline.get("config_id"), repo_root=repo_root)
+        if ext_arg is None and baseline.get("external_backup"):
+            ext_arg = Path(baseline["external_backup"]["path"])
+    else:
+        ext_arg = external_backup_path
+
+    current = build_block_e3_artifact_inventory(
+        repo_root=repo_root,
+        external_backup_path=ext_arg,
+    )
+    base_files = baseline.get("files", {})
+    cur_files = current.get("files", {})
+
+    missing = sorted(k for k in base_files if k not in cur_files)
+    added = sorted(k for k in cur_files if k not in base_files)
+    modified = sorted(
+        k
+        for k in base_files
+        if k in cur_files and base_files[k]["sha256"] != cur_files[k]["sha256"]
+    )
+
+    ext_mismatch = False
+    base_ext = baseline.get("external_backup")
+    cur_ext = current.get("external_backup")
+    if base_ext is not None:
+        if cur_ext is None or base_ext["sha256"] != cur_ext["sha256"]:
+            ext_mismatch = True
+
+    ok = not missing and not added and not modified and not ext_mismatch
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "inventory_version": baseline.get("inventory_version", "1.0"),
+        "study_block": "e3",
+        "baseline_count": len(base_files),
+        "current_count": len(cur_files),
+        "modified": modified,
+        "missing": missing,
+        "added_block_e3_files": added,
         "external_backup_ok": not ext_mismatch,
     }
