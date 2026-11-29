@@ -140,3 +140,30 @@ Because `results/` and `data/cache/` are gitignored (Amendment **A1**), export a
 - **MDI feature importance bias:** `RandomForestClassifier.feature_importances_` can favor continuous/high-cardinality features (including continuous Gaussian noise).
 - **Fixed split + 3 repeat seeds:** Repeats vary noise/model/selection RNG streams on one fixed 70/15/15 split; `mean ± sample SD (ddof=1)` is descriptive only and not a statistical significance test.
 - **Kaggle thin runner:** Provided as a fallback in [notebooks/kaggle_runner.ipynb](notebooks/kaggle_runner.ipynb) (**NOT RUN**; Local CPU is the approved primary environment per `D14`).
+
+---
+
+## 7. Extended Study Summary (branch `research/extended-study`)
+
+The `research/extended-study` branch adds three strictly isolated empirical blocks on top of the immutable Core Study (`cfg_9a46b8673984`, tag `v1.0.0-core` at `13870772a8331aa8de53a7eae66f5e69f9083d40`), bringing the complete project to **348 unique final predictor fits**, **72 unique final RF selector fits**, and **50 clean validation-only tuning fits**:
+
+| Block | Config File & ID | Frozen Commit | Scope | Unique Final Predictors | Unique RF Fits |
+|---|---|---|---|---:|---:|
+| **Core** | `configs/experiment.yaml` (`cfg_9a46b8673984`) | `13870772a8331aa8de53a7eae66f5e69f9083d40` | `pol`, `MiniBooNE`, `jannis` (`E1/E2`, `10k_cap`) | 144 | 36 |
+| **Block A** | `configs/extension_a.yaml` (`extcfg_a_98b1bcf43bca`) | `b8acb26ec67c8ea48769afd5d1cf64ac0704e4c0` | `eye_movements`, `house_16H` (`E1/E2`, `full_e2_cap`) | 96 | 24 |
+| **Block E4** | `configs/extension_e4.yaml` (`extcfg_e4_997e70624a3a`) | `ef9aa47b4fe6968103d2c07ec0176aafc430b87b` | `pol`, `MiniBooNE`, `jannis` (`N100`, budgets `q25/q50*/q75`) | 36 | 0 |
+| **Block E3** | `configs/extension_e3.yaml` (`extcfg_e3_6188a6387f22`) | `ba30588c91cd9ad330aef5c031601a2112aca093` | `MiniBooNE`, `jannis` (`5k/10k*/full` × `N0/N100`) | 72 | 12 |
+
+### Offline Integrated Analysis & Verification (`X5`)
+
+Run the strictly offline read-only integrated analyzer (zero training, zero new test predictions, zero OpenML fetches):
+
+```powershell
+.\.venv\Scripts\python.exe analyze_extension.py --block integrated
+```
+
+Outputs are generated in `results/extended/integrated/`:
+- **Research Team Handoff Docs:** `EXTENSION_FINAL_REPORT.md`, `RESEARCH_FINDINGS.md`, `METHODOLOGY_REFERENCE.md`, `FIGURE_AND_TABLE_GUIDE.md`, `ARTIFACT_INDEX.md`, `REPRODUCIBILITY_GUIDE.md`.
+- **Tables (`21` CSVs under `results/extended/integrated/tables/`):** Strictly separated analytical views (`E1/E2` `300` rows, `E3` `144` rows, `E4` `54` budget + `9` full-MLP references), `source_reference_map.csv` (`507` rows), `runtime_compute_accounting.csv`, and `missing_and_conflicts_report.csv`.
+- **Figures (`6` PNGs under `results/extended/integrated/figures/`):** Cross-block publication figures for 5-dataset E1/E2, E3 sample-size scaling, E4 budget trade-offs, and deduplicated compute accounting.
+- **Methodology & Inventory Guards:** `integrated_audit_summary.json` records `X5-C1` (all `264` MLP-family runs verified as `Adam`, `patience=15`, `QuantileTransformer`), `X5-C2` (`68` immutable Batch 1 files + prefix-verified `execution_batch_log.jsonl`), and `results/extended/logs/integrated_artifact_inventory.json`. See `docs/EXTENSION_DECISIONS.md` for all approved extension decisions (`EA1`–`EA6`, `X1`–`X5`).

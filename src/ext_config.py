@@ -1547,3 +1547,121 @@ def verify_block_e3_artifact_inventory(
         "added_block_e3_files": added,
         "external_backup_ok": not ext_mismatch,
     }
+
+
+INTEGRATED_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
+    ("integrated_outputs", "results/extended/integrated"),
+)
+
+
+def resolve_default_external_integrated_backup(
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Resolve optional sibling/env integrated X5 external backup ZIP path without hardcoding host paths."""
+    env_override = os.environ.get("CS114_INTEGRATED_BACKUP_ZIP", "").strip()
+    if env_override:
+        return Path(env_override)
+    root = (repo_root or Path.cwd()).resolve()
+    ext_dir = root.parent / f"{root.name}_extension_backup"
+    if not ext_dir.exists():
+        return None
+    exact = ext_dir / "CS114_ML_Extension_Integrated_Handoff_X5.zip"
+    if exact.exists():
+        return exact
+    matches = sorted(ext_dir.glob("CS114_ML_Extension_Integrated_Handoff_*.zip"))
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_integrated_artifact_inventory(
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Compute immutable SHA-256 inventory across all integrated X5 deliverables and external backup."""
+    root = (repo_root or Path.cwd()).resolve()
+    entries: dict[str, dict[str, Any]] = {}
+
+    for cat, rel_dir in INTEGRATED_INVENTORY_DIRS:
+        dir_path = root / rel_dir
+        if not dir_path.exists():
+            continue
+        for fp in sorted(dir_path.rglob("*")):
+            if fp.is_file():
+                rel_key = fp.relative_to(root).as_posix()
+                entries[rel_key] = {
+                    "category": cat,
+                    "size_bytes": fp.stat().st_size,
+                    "sha256": _sha256_file(fp),
+                }
+
+    resolved_ext: Path | None = (
+        resolve_default_external_integrated_backup(repo_root=root)
+        if external_backup_path is _AUTO_EXTERNAL_BACKUP
+        else external_backup_path
+    )
+    external_entry: dict[str, Any] | None = None
+    if resolved_ext is not None and resolved_ext.exists():
+        external_entry = {
+            "path": str(resolved_ext),
+            "size_bytes": resolved_ext.stat().st_size,
+            "sha256": _sha256_file(resolved_ext),
+        }
+
+    return {
+        "inventory_version": "1.0",
+        "study": "extended",
+        "study_block": "integrated",
+        "tracked_dirs": [d for _, d in INTEGRATED_INVENTORY_DIRS],
+        "integrated_file_count": len(entries),
+        "files": entries,
+        "external_backup": external_entry,
+    }
+
+
+def verify_integrated_artifact_inventory(
+    baseline_path: Path,
+    repo_root: Path | None = None,
+    external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+) -> dict[str, Any]:
+    """Verify read-only integrated X5 artifacts and external backup against saved SHA-256 inventory."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if external_backup_path is _AUTO_EXTERNAL_BACKUP:
+        ext_arg = resolve_default_external_integrated_backup(repo_root=repo_root)
+        if ext_arg is None and baseline.get("external_backup"):
+            ext_arg = Path(baseline["external_backup"]["path"])
+    else:
+        ext_arg = external_backup_path
+
+    current = build_integrated_artifact_inventory(
+        repo_root=repo_root,
+        external_backup_path=ext_arg,
+    )
+    base_files = baseline.get("files", {})
+    cur_files = current.get("files", {})
+
+    missing = sorted(k for k in base_files if k not in cur_files)
+    added = sorted(k for k in cur_files if k not in base_files)
+    modified = sorted(
+        k
+        for k in base_files
+        if k in cur_files and base_files[k]["sha256"] != cur_files[k]["sha256"]
+    )
+
+    ext_mismatch = False
+    base_ext = baseline.get("external_backup")
+    cur_ext = current.get("external_backup")
+    if base_ext is not None:
+        if cur_ext is None or base_ext["sha256"] != cur_ext["sha256"]:
+            ext_mismatch = True
+
+    ok = not missing and not added and not modified and not ext_mismatch
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "inventory_version": baseline.get("inventory_version", "1.0"),
+        "study_block": "integrated",
+        "baseline_count": len(base_files),
+        "current_count": len(cur_files),
+        "modified": modified,
+        "missing": missing,
+        "added_integrated_files": added,
+        "external_backup_ok": not ext_mismatch,
+    }

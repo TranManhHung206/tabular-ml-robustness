@@ -24,6 +24,7 @@ from src.config import (
     derive_noise_seeds,
     derive_selector_seed,
 )
+from src.ext_analysis import analyze_integrated_study
 from src.ext_config import (
     collect_block_a_dependency_fingerprints,
     compute_ext_execution_key,
@@ -954,18 +955,37 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Isolated Extended Study Final Analyzer (read-only against core)."
     )
-    parser.add_argument("--block", required=True, choices=("a", "e3", "e4"), help="Extension block ID.")
+    parser.add_argument("--block", required=True, choices=("a", "e3", "e4", "integrated"), help="Extension block ID.")
     parser.add_argument("--config", default=None, help="Block YAML config (defaults to configs/extension_<block>.yaml).")
-    parser.add_argument("--freeze-manifest", required=True, help="Path to block-scoped freeze manifest JSON.")
+    parser.add_argument("--freeze-manifest", default=None, help="Path to block-scoped freeze manifest JSON (required for a/e3/e4).")
+    parser.add_argument("--core-manifest", default="results/manifests/freeze_manifest.json", help="Core freeze manifest (integrated block).")
+    parser.add_argument("--a-manifest", default="results/extended/a/manifests/freeze_manifest_a.json", help="Block A freeze manifest (integrated block).")
+    parser.add_argument("--e3-manifest", default="results/extended/e3/manifests/freeze_manifest_e3.json", help="Block E3 freeze manifest (integrated block).")
+    parser.add_argument("--e4-manifest", default="results/extended/e4/manifests/freeze_manifest_e4.json", help="Block E4 freeze manifest (integrated block).")
     parser.add_argument("--raw-dir", default=None, help="Relative raw dir inside block output_root.")
     parser.add_argument("--out-dir", default=None, help="Relative output dir inside block output_root.")
-    parser.add_argument("--figures-dir", default=None, help="Relative figures dir inside block output_root (Block E3).")
+    parser.add_argument("--figures-dir", default=None, help="Relative figures dir inside block output_root (Block E3/integrated).")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.block == "integrated":
+        summary = analyze_integrated_study(
+            core_manifest_path=args.core_manifest,
+            a_manifest_path=args.a_manifest,
+            e3_manifest_path=args.e3_manifest,
+            e4_manifest_path=args.e4_manifest,
+            out_dir=args.out_dir,
+            figures_dir=args.figures_dir,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    if not args.freeze_manifest:
+        parser.error(f"--freeze-manifest is required for --block {args.block}.")
+
     cfg_path = Path(args.config) if args.config else Path(f"configs/extension_{args.block}.yaml")
     cfg = load_extension_config(cfg_path)
     extra_kwargs: dict[str, Any] = {}
