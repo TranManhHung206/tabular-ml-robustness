@@ -309,13 +309,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if audit["status"] == "PASS" else 2
         if args.block == "e3":
             out_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], str(cfg["paths"]["output_root"]))
-            audit = audit_e3_core_10k_sources(cfg=cfg, include_test_noise_check=False, output_dir=out_dir)
+            can_write = not bool(cfg.get("frozen", False))
+            audit = audit_e3_core_10k_sources(
+                cfg=cfg,
+                include_test_noise_check=False,
+                output_dir=out_dir,
+                allow_write_manifests=can_write,
+                verify_actual_dataset_snapshots=True,
+            )
             compact_e3 = {
                 k: v
                 for k, v in audit.items()
                 if k not in ("unique_10k_records", "alias_10k_records")
             }
             compact_e3["audit_manifest_path"] = str(out_dir / "core_10k_source_equivalence_audit.json")
+            compact_e3["audit_manifests_written"] = can_write
             print(json.dumps(compact_e3, indent=2, ensure_ascii=False))
             return 0 if audit["status"] == "PASS" else 2
         print(f"ERROR: --audit-sources is scoped to blocks e3/e4, got {args.block!r}.", file=sys.stderr)

@@ -984,14 +984,136 @@ def _audit_core_selection_file(
     return {"payload": payload, "sha256": _sha256_file(sel_abs), "path": to_repo_relative_posix(sel_abs, repo_root=root)}, None
 
 
+def _verify_s5_deterministic_against_y(
+    sub_m: dict[str, Any],
+    sp_obj: dict[str, Any],
+    y_bin: np.ndarray,
+    cfg: dict[str, Any],
+) -> None:
+    """Recompute S5 stratified subsample in memory from S10 + subset_subsample_seed and verify exact match & counts."""
+    sub_seed = int(cfg["e3"]["subset_subsample_seed"])
+    tu_pos = [int(i) for i in sp_obj["train_used_indices"]]
+    for s_cfg in cfg["e3"]["sizes"]:
+        lbl = str(s_cfg["label"])
+        entry = sub_m["subsets"][lbl]
+        sel_pos = [int(i) for i in entry["train_indices"]]
+        exp_counts, exp_pos = _class_counts_dict(y_bin, sel_pos)
+        if entry.get("class_counts") != exp_counts or abs(float(entry.get("positive_rate", -1.0)) - exp_pos) > 1e-12:
+            raise ValueError(f"{sub_m.get('dataset')}/{lbl}: actual y_bin class_counts mismatch.")
+        if not s_cfg.get("is_anchor", False) and s_cfg.get("train_cap") is not None:
+            cap_int = min(int(s_cfg["train_cap"]), len(sp_obj["train_full_indices"]))
+            picked, _ = train_test_split(
+                np.asarray(tu_pos, dtype=np.int64),
+                train_size=cap_int,
+                stratify=y_bin[np.asarray(tu_pos, dtype=np.int64)],
+                random_state=sub_seed,
+            )
+            if np.sort(picked).tolist() != sel_pos:
+                raise ValueError(f"{sub_m.get('dataset')}/{lbl}: non-deterministic S5 subsample mismatch.")
+
+
+def _load_and_verify_archived_full_pool(
+    cfg: dict[str, Any],
+    root: Path,
+    manifests_out_dir: Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Load and verify full-pool integrity offline from archived manifests without fetching OpenML frames (E3-F3)."""
+    fp_path = manifests_out_dir / "full_pool_integrity_audit.json"
+    if not fp_path.exists():
+        raise FileNotFoundError(f"Missing archived full-pool integrity audit: {fp_path}")
+    fp_audit = json.loads(fp_path.read_text(encoding="utf-8"))
+    if fp_audit.get("status") != "PASS":
+        raise ValueError(f"Archived full_pool_integrity_audit status is {fp_audit.get('status')!r}, expected 'PASS'.")
+
+    core_manifests = _resolve_core_paths(cfg, root)["core_manifests_dir"]
+    sp_objs: dict[str, dict[str, Any]] = {}
+    for ds, ds_cfg in cfg.get("datasets", {}).items():
+        oid = int(ds_cfg["openml_id"])
+        dup_pol = get_e3_dataset_policy(ds, cfg, "duplicate_policy")
+        fp_ds = fp_audit.get("datasets", {}).get(ds)
+        if not isinstance(fp_ds, dict):
+            raise ValueError(f"Archived full_pool_integrity_audit missing dataset {ds!r}.")
+        sp_path = core_manifests / f"split_{ds}.json"
+        pf_path = core_manifests / f"preflight_{ds}.json"
+        if not sp_path.exists() or not pf_path.exists():
+            raise FileNotFoundError(f"Missing Core manifests for {ds}: {sp_path} / {pf_path}")
+        sp_obj = json.loads(sp_path.read_text(encoding="utf-8"))
+        pf_obj = json.loads(pf_path.read_text(encoding="utf-8"))
+        sp_ver = verify_split_manifest_integrity(sp_obj, split_path=sp_path)
+
+        sp_proc = str(sp_obj.get("processed_snapshot_sha256", sp_obj.get("snapshot_sha256", "")))
+        sp_dup = str(sp_obj.get("duplicate_policy", ""))
+        dup_ok = (sp_dup == dup_pol) or (
+            ds == "jannis" and dup_pol == "none" and sp_dup == "pending_preflight" and int(sp_obj.get("n_rows_dropped", 0)) == 0
+        )
+        if (
+            not dup_ok
+            or int(fp_ds.get("openml_id", -1)) != oid
+            or int(sp_obj.get("openml_id", -1)) != oid
+            or int(pf_obj.get("openml", {}).get("openml_id", -1)) != oid
+            or fp_ds.get("split_id") != sp_ver["split_id"]
+            or fp_ds.get("split_manifest_sha256") != sp_ver["split_manifest_sha256"]
+            or fp_ds.get("split_content_sha256") != sp_ver["split_content_sha256"]
+            or fp_ds.get("preflight_manifest_sha256") != _sha256_file(pf_path)
+            or fp_ds.get("raw_snapshot_sha256") != str(sp_obj.get("raw_snapshot_sha256"))
+            or fp_ds.get("raw_snapshot_sha256") != str(pf_obj.get("raw_snapshot_sha256"))
+            or fp_ds.get("processed_snapshot_sha256") != sp_proc
+            or fp_ds.get("processed_snapshot_sha256") != str(pf_obj.get("processed_snapshot_sha256"))
+            or int(fp_ds.get("counts", {}).get("n_total", -1)) != int(sp_ver["counts"]["n_total"])
+            or int(fp_ds.get("counts", {}).get("n_train_full", -1)) != len(sp_obj["train_full_indices"])
+            or int(fp_ds.get("counts", {}).get("n_train_used_10k", -1)) != len(sp_obj["train_used_indices"])
+        ):
+            raise ValueError(f"Offline archived full-pool / split / preflight mismatch for {ds!r}.")
+        sp_objs[ds] = sp_obj
+    return fp_audit, sp_objs
+
+
+def _load_and_verify_existing_subsets(
+    cfg: dict[str, Any],
+    root: Path,
+    manifests_out_dir: Path,
+    fp_audit: dict[str, Any],
+    sp_objs: dict[str, dict[str, Any]],
+    *,
+    verify_actual_dataset_snapshots: bool,
+) -> dict[str, dict[str, Any]]:
+    """Load existing subsets_<ds>.json files and strictly verify integrity without writing (E3-F2)."""
+    out: dict[str, dict[str, Any]] = {}
+    for ds in cfg.get("datasets", {}):
+        sub_path = manifests_out_dir / f"subsets_{ds}.json"
+        if not sub_path.exists():
+            raise FileNotFoundError(f"Missing pre-freeze subsets manifest: {sub_path}")
+        sub_m = json.loads(sub_path.read_text(encoding="utf-8"))
+        sp_obj = sp_objs[ds]
+        fp_ds = fp_audit["datasets"][ds]
+        verify_e3_subset_manifest(sub_m, sp_obj, cfg)
+        if (
+            sub_m.get("raw_snapshot_sha256") != fp_ds["raw_snapshot_sha256"]
+            or sub_m.get("processed_snapshot_sha256") != fp_ds["processed_snapshot_sha256"]
+            or int(sub_m.get("d0", -1)) != int(fp_ds["d0"])
+        ):
+            raise ValueError(f"{ds}: existing subsets_{ds}.json snapshot/d0 mismatch against full-pool audit.")
+        if verify_actual_dataset_snapshots:
+            _, _, _, y_bin, _, proc_sha, _ = _load_processed_dataset_frame(ds, cfg, root)
+            if proc_sha != fp_ds["processed_snapshot_sha256"]:
+                raise ValueError(f"{ds}: live processed snapshot mismatch during subset check.")
+            _verify_s5_deterministic_against_y(sub_m, sp_obj, y_bin, cfg)
+        out[ds] = sub_m
+    return out
+
+
 def audit_e3_core_10k_sources(
     cfg: dict[str, Any],
     repo_root: Path | None = None,
     *,
     include_test_noise_check: bool = False,
     output_dir: Path | None = None,
+    allow_write_manifests: bool = False,
+    verify_actual_dataset_snapshots: bool = True,
 ) -> dict[str, Any]:
     """Audit full-pool integrity, nested subsets, row-aligned noise bridge, and all 48 logical Core 10k E2 refs (fail-closed)."""
+    if allow_write_manifests and bool(cfg.get("frozen", False)):
+        raise ValueError("Refusing allow_write_manifests=True when E3 config is frozen (E3-F2 immutability guard).")
     output_root = _assert_block_e3(cfg)
     root = (repo_root or Path.cwd()).resolve()
     manifests_out_dir = (
@@ -1010,7 +1132,8 @@ def audit_e3_core_10k_sources(
             "bit_exact_training_reproducibility_claimed": False,
             "issues": [{"issue": "core_load_failed", "detail": str(exc)}],
         }
-        write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
+        if allow_write_manifests:
+            write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
         return report
 
     # Verify XGB, MLP, RF, Preprocessing, Training recipes match Core config cleanly
@@ -1031,21 +1154,63 @@ def audit_e3_core_10k_sources(
     if cfg["models"]["mlp_training"] != core_cfg["models"]["mlp_training"]:
         issues.append({"issue": "mlp_training_recipe_mismatch", "detail": "mlp_training != core"})
 
-    fp_audit = audit_e3_full_pool_integrity(cfg, repo_root=root, output_path=manifests_out_dir / "full_pool_integrity_audit.json")
-    if fp_audit["status"] != "PASS":
-        issues.extend([{"issue": f"full_pool:{it['issue']}", "detail": str(it.get("detail", ""))} for it in fp_audit["issues"]])
-        report = {
-            "audit_gate": "E3_CORE_10K_SOURCE_EQUIVALENCE",
-            "status": "FAIL",
-            "bit_exact_training_reproducibility_claimed": False,
-            "full_pool_integrity_status": fp_audit["status"],
-            "issues": issues,
-        }
-        write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
-        return report
-
-    subset_manifests = build_e3_subset_manifests(cfg, repo_root=root, write_files=True)
     core_paths = _resolve_core_paths(cfg, root)
+    core_manifests = core_paths["core_manifests_dir"]
+
+    if allow_write_manifests:
+        if not verify_actual_dataset_snapshots:
+            raise ValueError("allow_write_manifests=True requires verify_actual_dataset_snapshots=True.")
+        fp_audit = audit_e3_full_pool_integrity(cfg, repo_root=root, output_path=manifests_out_dir / "full_pool_integrity_audit.json")
+        if fp_audit["status"] != "PASS":
+            issues.extend([{"issue": f"full_pool:{it['issue']}", "detail": str(it.get("detail", ""))} for it in fp_audit["issues"]])
+            report = {
+                "audit_gate": "E3_CORE_10K_SOURCE_EQUIVALENCE",
+                "status": "FAIL",
+                "bit_exact_training_reproducibility_claimed": False,
+                "full_pool_integrity_status": fp_audit["status"],
+                "issues": issues,
+            }
+            write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
+            return report
+        subset_manifests = build_e3_subset_manifests(cfg, repo_root=root, write_files=True)
+    else:
+        try:
+            if verify_actual_dataset_snapshots:
+                fp_audit = audit_e3_full_pool_integrity(cfg, repo_root=root, output_path=None)
+                if fp_audit["status"] != "PASS":
+                    issues.extend([{"issue": f"full_pool:{it['issue']}", "detail": str(it.get("detail", ""))} for it in fp_audit["issues"]])
+                    return {
+                        "audit_gate": "E3_CORE_10K_SOURCE_EQUIVALENCE",
+                        "status": "FAIL",
+                        "bit_exact_training_reproducibility_claimed": False,
+                        "full_pool_integrity_status": fp_audit["status"],
+                        "issues": issues,
+                    }
+                archived_fp, sp_objs = _load_and_verify_archived_full_pool(cfg, root, manifests_out_dir)
+                for ds in cfg.get("datasets", {}):
+                    if archived_fp["datasets"].get(ds) != fp_audit["datasets"].get(ds):
+                        raise ValueError(f"Archived full_pool_integrity_audit.json disagrees with live audit for {ds!r}.")
+            else:
+                fp_audit, sp_objs = _load_and_verify_archived_full_pool(cfg, root, manifests_out_dir)
+            subset_manifests = _load_and_verify_existing_subsets(
+                cfg,
+                root,
+                manifests_out_dir,
+                fp_audit,
+                sp_objs,
+                verify_actual_dataset_snapshots=verify_actual_dataset_snapshots,
+            )
+            if not (manifests_out_dir / "core_10k_source_equivalence_audit.json").exists():
+                raise FileNotFoundError(f"Missing pre-freeze audit artifact: {manifests_out_dir / 'core_10k_source_equivalence_audit.json'}")
+        except Exception as exc:
+            return {
+                "audit_gate": "E3_CORE_10K_SOURCE_EQUIVALENCE",
+                "status": "FAIL",
+                "bit_exact_training_reproducibility_claimed": False,
+                "full_pool_integrity_status": "FAIL",
+                "issues": [*issues, {"issue": "readonly_manifest_verification_failed", "detail": str(exc)}],
+            }
+
     core_raw_dir = core_paths["core_raw_dir"]
     core_cfg_id = str(core_fm["config_id"])
     core_git = str(core_fm["git_commit"])
@@ -1300,17 +1465,36 @@ def audit_e3_core_10k_sources(
                         "equivalence_status": "VERIFIED_EQUIVALENT_N0_ALIAS",
                     }
 
-    # Verify row-aligned noise bridge & match against Core N100 expected train/val fingerprints
+    # Verify row-aligned noise bridge & match against Core N100 expected train/val (and test if authorized) fingerprints
+    nb_path = manifests_out_dir / "noise_bridge_verification.json"
     nb_report = verify_e3_noise_bridge_all(
         cfg,
         subset_manifests,
         expected_core_fps=expected_n100_fps,
         include_test=include_test_noise_check,
         repo_root=root,
-        output_path=manifests_out_dir / "noise_bridge_verification.json",
+        output_path=(nb_path if allow_write_manifests else None),
     )
     if nb_report["status"] != "PASS":
         issues.extend([{"issue": f"noise_bridge:{it['issue']}", "detail": str(it.get("detail", ""))} for it in nb_report["issues"]])
+    elif not allow_write_manifests:
+        if not nb_path.exists():
+            issues.append({"issue": "missing_pre_freeze_noise_bridge", "detail": str(nb_path)})
+        else:
+            archived_nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            if archived_nb.get("status") != "PASS" or archived_nb.get("test_noise_generated_any") is not False:
+                issues.append({"issue": "invalid_pre_freeze_noise_bridge_header", "detail": f"status={archived_nb.get('status')!r}, test={archived_nb.get('test_noise_generated_any')!r}"})
+            elif set(archived_nb.get("entries", {}).keys()) != set(nb_report["entries"].keys()):
+                issues.append({"issue": "pre_freeze_noise_bridge_keys_mismatch", "detail": str(sorted(archived_nb.get("entries", {}).keys()))})
+            else:
+                for tag, cur_e in nb_report["entries"].items():
+                    arc_e = archived_nb["entries"][tag]
+                    if (
+                        arc_e.get("noise_seeds") != cur_e.get("noise_seeds")
+                        or arc_e.get("shared_row_equality") != cur_e.get("shared_row_equality")
+                        or any(arc_e.get("fingerprints", {}).get(k) != cur_e["fingerprints"][k] for k in ("train_5k", "train_10k", "train_full", "train_extra", "val"))
+                    ):
+                        issues.append({"issue": "pre_freeze_noise_bridge_tampered", "detail": tag})
 
     status = (
         "PASS"
@@ -1328,6 +1512,8 @@ def audit_e3_core_10k_sources(
         "study_block": "e3",
         "status": status,
         "bit_exact_training_reproducibility_claimed": False,
+        "manifests_written": bool(allow_write_manifests),
+        "verify_actual_dataset_snapshots": bool(verify_actual_dataset_snapshots),
         "core_config_sha256": core_sha,
         "core_freeze_manifest_sha256": core_fm_sha,
         "core_git_commit": core_git,
@@ -1349,7 +1535,8 @@ def audit_e3_core_10k_sources(
             else None
         ),
     }
-    write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
+    if allow_write_manifests:
+        write_json_atomic(manifests_out_dir / "core_10k_source_equivalence_audit.json", report)
     return report
 
 
@@ -1361,10 +1548,19 @@ def audit_e3_core_10k_sources(
 def collect_block_e3_dependency_fingerprints(
     cfg: dict[str, Any],
     repo_root: Path | None = None,
+    *,
+    allow_write_manifests: bool = False,
+    verify_actual_dataset_snapshots: bool = True,
 ) -> dict[str, Any]:
-    """Collect complete E3 freeze dependency fingerprints across Core, splits, subsets, noise bridge, and 36 10k anchors (F1/E4-F1)."""
+    """Collect complete E3 freeze dependency fingerprints across Core, splits, subsets, noise bridge, and 36 10k anchors (F1/E4-F1/E3-F2)."""
     root = (repo_root or Path.cwd()).resolve()
-    audit = audit_e3_core_10k_sources(cfg, repo_root=root, include_test_noise_check=False)
+    audit = audit_e3_core_10k_sources(
+        cfg,
+        repo_root=root,
+        include_test_noise_check=False,
+        allow_write_manifests=allow_write_manifests,
+        verify_actual_dataset_snapshots=verify_actual_dataset_snapshots,
+    )
     if audit["status"] != "PASS":
         raise ValueError(f"E3 source audit failed: {audit.get('issues')}")
 
@@ -1380,7 +1576,9 @@ def collect_block_e3_dependency_fingerprints(
             anchor_hashes[cell_tag]["selected"] = rec["source_selected_features_sha256"]
 
     nb_path = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], _assert_block_e3(cfg), repo_root=root) / "noise_bridge_verification.json"
-    nb_sha = _sha256_file(nb_path) if nb_path.exists() else ""
+    if not nb_path.exists():
+        raise FileNotFoundError(f"Missing pre-freeze noise bridge verification manifest: {nb_path}")
+    nb_sha = _sha256_file(nb_path)
 
     provenance_bundle = {
         "core_config_sha256": audit["core_config_sha256"],
@@ -2226,6 +2424,8 @@ def _validate_e3_final_record(
         "noise_rejection": diag["noise_rejection"],
         "expected_random_retention": float(diag["expected_random_retention"]),
         "expected_random_rejection": diag["expected_random_rejection"],
+        "selected_features_path": meta.get("selected_features_path"),
+        "runtime_telemetry": meta.get("runtime_telemetry"),
     }, None, None, None
 
 
@@ -2303,16 +2503,26 @@ def _select_e3_target_cells(
     all_new_sizes = [str(s["label"]) for s in cfg["e3"]["sizes"] if not s.get("is_anchor", False)]
     all_seeds = [int(s) for s in cfg["seeds"]["repeat_seeds"]]
 
+    if seed is not None and seeds is not None:
+        raise ValueError("Specify either --seed or --seeds, not both (E3-F1).")
+    if run_all and (seed is not None or seeds is not None):
+        raise ValueError("Do not combine --all with --seed or --seeds (E3-F1).")
+
     req_ds = [dataset] if dataset is not None else all_ds
     req_sizes = [size] if size is not None else all_new_sizes
     if seeds is not None:
-        req_seeds = [int(s) for s in seeds]
+        raw_seeds = [int(s) for s in seeds]
+        if not raw_seeds:
+            raise ValueError("--seeds cannot be empty (E3-F1).")
+        if len(set(raw_seeds)) != len(raw_seeds):
+            raise ValueError(f"Duplicate seeds in --seeds are not allowed: {raw_seeds} (E3-F1).")
+        req_seeds = raw_seeds
     elif seed is not None:
         req_seeds = [int(seed)]
-    elif run_all or (dataset is None and size is None):
-        req_seeds = all_seeds
+    elif run_all:
+        req_seeds = list(all_seeds)
     else:
-        raise ValueError("Specify --seed, --seeds, or --all when running final E3.")
+        raise ValueError("Explicit seed scope required: specify --seed, --seeds, or --all (E3-F1).")
 
     for d in req_ds:
         if d not in all_ds:
@@ -2336,6 +2546,125 @@ def _select_e3_target_cells(
     return cells, req_ds, req_seeds
 
 
+def verify_e3_final_test_noise_bridge(
+    cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> dict[tuple[str, str, int], dict[str, str]]:
+    """Verify E3 test-noise fingerprints against stored Core N100 sidecars across all 6 (dataset, seed) pairs BEFORE predictions (E3-F2).
+
+    Writes post-authorization report ONLY to results/extended/e3/manifests/noise_bridge_final_verification.json,
+    preserving pre-freeze noise_bridge_verification.json byte-for-byte.
+    """
+    output_root = _assert_block_e3(cfg)
+    root = (repo_root or Path.cwd()).resolve()
+    manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root, repo_root=root)
+    pre_nb_path = manifests_dir / "noise_bridge_verification.json"
+    if not pre_nb_path.exists():
+        raise FileNotFoundError(f"Missing pre-freeze noise bridge verification manifest: {pre_nb_path}")
+    pre_nb_sha = _sha256_file(pre_nb_path)
+
+    core_raw_dir = _resolve_core_paths(cfg, root)["core_raw_dir"]
+    scheme = str(cfg["seed_scheme_version"])
+    extra_domain = str(cfg["e3"].get("extra_noise_domain", "E3_train_extra_v1"))
+
+    entries: dict[str, Any] = {}
+    issues: list[dict[str, str]] = []
+    out: dict[tuple[str, str, int], dict[str, str]] = {}
+
+    for ds in cfg["datasets"]:
+        sub_m = json.loads((manifests_dir / f"subsets_{ds}.json").read_text(encoding="utf-8"))
+        d0 = int(sub_m["d0"])
+        for rep_seed in [int(s) for s in cfg["seeds"]["repeat_seeds"]]:
+            tag = f"{ds}_seed{rep_seed}"
+            sidecar_fps: dict[str, dict[str, str]] = {}
+            for model_id in ("xgboost", "mlp", "rf_filter", "random_selection"):
+                matches = sorted(core_raw_dir.glob(f"{ds}_E2_{model_id}_N100_seed{rep_seed}__*.csv"))
+                if len(matches) != 1:
+                    issues.append({"pair": tag, "issue": f"core_n100_csv_count:{model_id}={len(matches)}"})
+                    continue
+                meta_p = matches[0].with_name(f"{matches[0].stem}.meta.json")
+                if not meta_p.exists():
+                    issues.append({"pair": tag, "issue": f"missing_core_meta:{meta_p.name}"})
+                    continue
+                meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                nfp = meta_obj.get("noise_fingerprint")
+                if not isinstance(nfp, dict) or set(nfp.keys()) != {"train", "val", "test"}:
+                    issues.append({"pair": tag, "issue": f"invalid_core_nfp:{model_id}"})
+                    continue
+                sidecar_fps[model_id] = {k: str(v) for k, v in nfp.items()}
+
+            distinct_fps = {json.dumps(v, sort_keys=True) for v in sidecar_fps.values()}
+            if len(sidecar_fps) != 4 or len(distinct_fps) != 1:
+                issues.append({"pair": tag, "issue": "inconsistent_core_n100_sidecar_fps"})
+                continue
+
+            core_fp = next(iter(sidecar_fps.values()))
+            try:
+                nb = build_e3_noise_bridge(
+                    dataset=ds,
+                    repeat_seed=rep_seed,
+                    d0=d0,
+                    subset_manifest=sub_m,
+                    include_test=True,
+                    expected_core_fp=core_fp,
+                    extra_domain=extra_domain,
+                    scheme_version=scheme,
+                )
+            except Exception as exc:
+                issues.append({"pair": tag, "issue": f"noise_bridge_test_mismatch:{exc}"})
+                continue
+
+            test_match = nb["fingerprints"]["test_actual"] == core_fp["test"]
+            train10_match = nb["fingerprints"]["train_10k"] == core_fp["train"]
+            val_match = nb["fingerprints"]["val"] == core_fp["val"]
+            if not (test_match and train10_match and val_match):
+                issues.append({"pair": tag, "issue": "test_train10k_or_val_fp_mismatch"})
+                continue
+
+            entries[tag] = {
+                "dataset": ds,
+                "repeat_seed": rep_seed,
+                "core_n100_sidecar_models_checked": sorted(sidecar_fps.keys()),
+                "core_test_sidecar_fp": core_fp["test"],
+                "e3_test_fp": nb["fingerprints"]["test_actual"],
+                "core_train10k_sidecar_fp": core_fp["train"],
+                "e3_train10k_fp": nb["fingerprints"]["train_10k"],
+                "core_val_sidecar_fp": core_fp["val"],
+                "e3_val_fp": nb["fingerprints"]["val"],
+                "test_noise_match": True,
+                "train10k_noise_match": True,
+                "val_noise_match": True,
+            }
+            for size_lbl in ("5k", "10k", "full"):
+                out[(ds, size_lbl, rep_seed)] = {
+                    "train": str(nb["fingerprints"][f"train_{size_lbl}"]),
+                    "val": str(nb["fingerprints"]["val"]),
+                    "test": str(nb["fingerprints"]["test_actual"]),
+                }
+
+    final_report = {
+        "audit_gate": "E3_FINAL_TEST_NOISE_BRIDGE",
+        "study": "extended",
+        "study_block": "e3",
+        "config_id": manifest["config_id"],
+        "config_sha256": manifest["config_sha256"],
+        "git_commit": manifest["git_commit"],
+        "pre_freeze_noise_bridge_path": to_repo_relative_posix(pre_nb_path, repo_root=root),
+        "pre_freeze_noise_bridge_sha256": pre_nb_sha,
+        "test_noise_generated_any": True,
+        "core_test_noise_match_count": f"{len(entries)}/6",
+        "status": "PASS" if (not issues and len(entries) == 6) else "FAIL",
+        "entries": entries,
+        "issues": issues,
+    }
+    write_json_atomic(manifests_dir / "noise_bridge_final_verification.json", final_report)
+    if final_report["status"] != "PASS":
+        raise ValueError(f"E3 final test-noise verification against Core sidecars FAILED: {issues}")
+    return out
+
+
 def run_block_e3_final(
     cfg: dict[str, Any],
     freeze_manifest_path: Path,
@@ -2354,9 +2683,18 @@ def run_block_e3_final(
 ) -> dict[str, Any]:
     """Run authorized Block E3 final matrix (strictly fail-closed against frozen manifest & Core audit)."""
     t_batch0 = time.perf_counter()
+    if validation_mode != "live":
+        raise ValueError(f"Final E3 execution requires validation_mode='live', got {validation_mode!r} (E3-F1 fail-closed).")
     output_root = _assert_block_e3(cfg)
+    cells, req_ds, req_seeds = _select_e3_target_cells(cfg, dataset=dataset, size=size, seed=seed, seeds=seeds, run_all=run_all)
+
     root = (repo_root or Path.cwd()).resolve()
-    deps = collect_block_e3_dependency_fingerprints(cfg, repo_root=root)
+    deps = collect_block_e3_dependency_fingerprints(
+        cfg,
+        repo_root=root,
+        allow_write_manifests=False,
+        verify_actual_dataset_snapshots=True,
+    )
     scope = build_block_e3_freeze_scope(cfg, subset_counts_by_dataset=deps["subset_counts"])
     env_meta = collect_environment_metadata(device=device, cpu_threads=int(cfg["execution"]["cpu_threads"]))
 
@@ -2371,7 +2709,6 @@ def run_block_e3_final(
         repo_root=root,
     )
 
-    cells, req_ds, req_seeds = _select_e3_target_cells(cfg, dataset=dataset, size=size, seed=seed, seeds=seeds, run_all=run_all)
     manifests_dir = resolve_safe_extension_path(cfg["paths"]["manifests_dir"], output_root, repo_root=root)
     raw_dir = resolve_safe_extension_path(cfg["paths"]["raw_dir"], output_root, repo_root=root)
     sel_dir = resolve_safe_extension_path(f"{cfg['paths']['selected_features_dir']}/final", output_root, repo_root=root)
@@ -2381,7 +2718,7 @@ def run_block_e3_final(
     logs_dir.mkdir(parents=True, exist_ok=True)
     write_environment_manifest(manifests_dir / "environment_manifest.json", env_meta)
 
-    exp_fps_by_size = _build_expected_fps_from_audit_and_manifest(cfg, manifest, repo_root=root)
+    exp_fps_by_size = verify_e3_final_test_noise_bridge(cfg, manifest, repo_root=root)
     scheme = str(cfg["seed_scheme_version"])
     extra_domain = str(cfg["e3"].get("extra_noise_domain", "E3_train_extra_v1"))
     sel_exp_sem = str(cfg["e3"].get("selector_seed_experiment_semantic", "E2"))
@@ -2535,6 +2872,8 @@ def run_block_e3_final(
             eff_hash = str(deps["selected_model_config_hashes"][ds][fam])
 
             sel_rel_str: str | None = None
+            t_cell0 = time.perf_counter()
+            rss_before_b, _, ram_method = _query_process_memory_bytes()
             if cond == "N0":
                 X_tr_in, y_tr_in = tx_b.X_train, tx_b.y_train
                 X_va_in, y_va_in = tx_b.X_val, tx_b.y_val
@@ -2691,6 +3030,16 @@ def run_block_e3_final(
                 labels=eval_labels,
                 zero_division=zero_div,
             )
+            t_cell_wall = time.perf_counter() - t_cell0
+            rss_after_b, os_peak_after_b, ram_method_after = _query_process_memory_bytes()
+            mib = 1024.0 * 1024.0
+            runtime_telemetry = {
+                "cell_wall_clock_seconds": round(float(t_cell_wall), 6),
+                "process_rss_before_mb": round(rss_before_b / mib, 3) if rss_before_b is not None else None,
+                "process_rss_after_mb": round(rss_after_b / mib, 3) if rss_after_b is not None else None,
+                "os_cumulative_peak_ram_mb": round(os_peak_after_b / mib, 3) if os_peak_after_b is not None else None,
+                "ram_measurement_method": ram_method_after or ram_method,
+            }
 
             csv_row = {
                 "run_id": run_id,
@@ -2771,6 +3120,7 @@ def run_block_e3_final(
                 "val_loss": float(fit.val_loss),
                 "diagnostics": diag,
                 "selected_features_path": sel_rel_str,
+                "runtime_telemetry": runtime_telemetry,
                 "cpu_threads": cpu_threads,
                 "freeze_manifest_config_id": manifest["config_id"],
                 "freeze_manifest_config_sha256": manifest["config_sha256"],
@@ -2954,20 +3304,39 @@ def _plot_e3_figures(
     return saved
 
 
+def _spearman_rank_corr(vec_a: Sequence[float], vec_b: Sequence[float]) -> float | None:
+    if len(vec_a) != len(vec_b) or len(vec_a) < 2:
+        return None
+    ra = pd.Series(vec_a, dtype=np.float64).rank(method="average").to_numpy(dtype=np.float64)
+    rb = pd.Series(vec_b, dtype=np.float64).rank(method="average").to_numpy(dtype=np.float64)
+    da = ra - float(ra.mean())
+    db = rb - float(rb.mean())
+    denom = math.sqrt(float((da * da).sum()) * float((db * db).sum()))
+    if denom <= 0.0:
+        return None
+    return float((da * db).sum() / denom)
+
+
 def analyze_block_e3_results(
     freeze_manifest_path: Path,
     *,
     cfg: dict[str, Any] | None = None,
     raw_dir: str | None = None,
     out_dir: str | None = None,
+    figures_dir: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Perform strict fail-closed Block E3 audit and generate logical (144 rows), summary, paired, runtime, and figure artifacts."""
+    """Perform strict fail-closed Block E3 audit offline from archived manifests and export summary, cross-size, stability, and figure artifacts."""
     root = (repo_root or Path.cwd()).resolve()
     e3_cfg = cfg if cfg is not None else load_extension_config(root / "configs/extension_e3.yaml", repo_root=root)
     output_root = _assert_block_e3(e3_cfg)
 
-    deps = collect_block_e3_dependency_fingerprints(e3_cfg, repo_root=root)
+    deps = collect_block_e3_dependency_fingerprints(
+        e3_cfg,
+        repo_root=root,
+        allow_write_manifests=False,
+        verify_actual_dataset_snapshots=False,
+    )
     scope = build_block_e3_freeze_scope(e3_cfg, subset_counts_by_dataset=deps["subset_counts"])
     env_meta = collect_environment_metadata(device=str(e3_cfg["execution"]["default_device"]), cpu_threads=int(e3_cfg["execution"]["cpu_threads"]))
     manifest = validate_extension_freeze_manifest(
@@ -2981,14 +3350,26 @@ def analyze_block_e3_results(
         repo_root=root,
     )
 
-    audit = audit_e3_core_10k_sources(e3_cfg, repo_root=root, include_test_noise_check=True)
+    audit = audit_e3_core_10k_sources(
+        e3_cfg,
+        repo_root=root,
+        include_test_noise_check=True,
+        allow_write_manifests=False,
+        verify_actual_dataset_snapshots=False,
+    )
     if audit["status"] != "PASS":
         raise ValueError(f"E3 analysis aborted: Core 10k / noise bridge verification failed: {audit.get('issues')}")
 
     raw_rel = raw_dir or str(e3_cfg["paths"]["raw_dir"])
     safe_raw_dir = resolve_safe_extension_path(raw_rel, output_root, repo_root=root)
-    safe_summary_dir = resolve_safe_extension_path(out_dir or str(e3_cfg["paths"]["summary_dir"]), output_root, repo_root=root)
-    safe_figures_dir = resolve_safe_extension_path(str(e3_cfg["paths"]["figures_dir"]), output_root, repo_root=root)
+    summary_rel = out_dir or str(e3_cfg["paths"]["summary_dir"])
+    safe_summary_dir = resolve_safe_extension_path(summary_rel, output_root, repo_root=root)
+    if figures_dir is not None:
+        safe_figures_dir = resolve_safe_extension_path(figures_dir, output_root, repo_root=root)
+    elif out_dir is not None:
+        safe_figures_dir = resolve_safe_extension_path(f"{summary_rel.rstrip('/\\\\')}/figures", output_root, repo_root=root)
+    else:
+        safe_figures_dir = resolve_safe_extension_path(str(e3_cfg["paths"]["figures_dir"]), output_root, repo_root=root)
     safe_summary_dir.mkdir(parents=True, exist_ok=True)
     safe_figures_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2999,6 +3380,11 @@ def analyze_block_e3_results(
     expected_new_list = [(ds, sz, c, m, s) for ds in datasets for sz in new_sizes for s in seeds for (c, m) in cell_specs]
     expected_new_set = set(expected_new_list)
     exp_fps_by_size = _build_expected_fps_from_audit_and_manifest(e3_cfg, manifest, repo_root=root)
+    for ds in datasets:
+        for rep_seed in seeds:
+            core_n100_fp = audit["unique_10k_records"][f"{ds}_N100_mlp_seed{rep_seed}"]["source_noise_fingerprint"]
+            if exp_fps_by_size[(ds, "10k", rep_seed)] != core_n100_fp:
+                raise ValueError(f"Offline noise fingerprint mismatch vs Core sidecar for {ds}/seed{rep_seed}.")
 
     issues: list[dict[str, str]] = []
     valid_by_cell: dict[tuple[str, str, str, str, int], list[dict[str, Any]]] = defaultdict(list)
@@ -3251,6 +3637,147 @@ def analyze_block_e3_results(
                         "total_fit_time_mean": ft_a["mean"],
                     })
 
+    # Cross-size paired changes per matched seed (5k->10k, 10k->full, 5k->full) (E3-F3)
+    size_pairs = [("5k", "10k"), ("10k", "full"), ("5k", "full")]
+    cross_size_rows: list[dict[str, Any]] = []
+    for ds in datasets:
+        for sz_a, sz_b in size_pairs:
+            n_a = int(deps["subset_counts"][ds][sz_a])
+            n_b = int(deps["subset_counts"][ds][sz_b])
+            for cond in scope["conditions"]:
+                for mod in scope["models"]:
+                    is_al = cond == "N0" and mod in ("rf_filter", "random_selection")
+                    acc_a_l, acc_b_l, d_acc_l, d_f1_l, d_auc_l = [], [], [], [], []
+                    for s in seeds:
+                        ra = by_key.get((ds, sz_a, cond, mod, s))
+                        rb = by_key.get((ds, sz_b, cond, mod, s))
+                        if ra is None or rb is None:
+                            continue
+                        acc_a_l.append(float(ra["test_accuracy"]))
+                        acc_b_l.append(float(rb["test_accuracy"]))
+                        d_acc_l.append(100.0 * (float(rb["test_accuracy"]) - float(ra["test_accuracy"])))
+                        d_f1_l.append(100.0 * (float(rb["test_macro_f1"]) - float(ra["test_macro_f1"])))
+                        if ra.get("test_roc_auc") is not None and rb.get("test_roc_auc") is not None:
+                            d_auc_l.append(100.0 * (float(rb["test_roc_auc"]) - float(ra["test_roc_auc"])))
+                    if not d_acc_l:
+                        continue
+                    aa_s, ab_s = aggregate_mean_sd(acc_a_l), aggregate_mean_sd(acc_b_l)
+                    da_s, df_s, du_s = aggregate_mean_sd(d_acc_l), aggregate_mean_sd(d_f1_l), aggregate_mean_sd(d_auc_l)
+                    cross_size_rows.append({
+                        "dataset": ds,
+                        "transition": f"{sz_a}_to_{sz_b}",
+                        "size_from": sz_a,
+                        "size_to": sz_b,
+                        "n_train_from": n_a,
+                        "n_train_to": n_b,
+                        "condition": cond,
+                        "model": mod,
+                        "is_alias": is_al,
+                        "n_matched": da_s["n"],
+                        "test_accuracy_from_mean": aa_s["mean"],
+                        "test_accuracy_to_mean": ab_s["mean"],
+                        "delta_test_accuracy_pp_mean": da_s["mean"],
+                        "delta_test_accuracy_pp_sd": da_s["sd"],
+                        "delta_test_macro_f1_pp_mean": df_s["mean"],
+                        "delta_test_macro_f1_pp_sd": df_s["sd"],
+                        "delta_test_roc_auc_pp_mean": du_s["mean"],
+                        "delta_test_roc_auc_pp_sd": du_s["sd"],
+                    })
+
+    # RF ranking & top-k selection stability across sample sizes per matched (dataset, seed) (E3-F3)
+    rf_sel_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for ds in datasets:
+        for s in seeds:
+            c_rec = audit["unique_10k_records"].get(f"{ds}_N100_rf_filter_seed{s}")
+            if c_rec and c_rec.get("source_selected_features_path"):
+                p10 = root / str(c_rec["source_selected_features_path"])
+                if p10.exists():
+                    rf_sel_cache[(ds, "10k", s)] = json.loads(p10.read_text(encoding="utf-8"))
+            for sz in new_sizes:
+                n_rec = new_by_key.get((ds, sz, "N100", "rf_filter", s))
+                if n_rec and n_rec.get("selected_features_path"):
+                    pn = resolve_safe_extension_path(str(n_rec["selected_features_path"]), output_root, repo_root=root)
+                    if pn.exists():
+                        rf_sel_cache[(ds, sz, s)] = json.loads(pn.read_text(encoding="utf-8"))
+
+    rf_stability_rows: list[dict[str, Any]] = []
+    for ds in datasets:
+        d0_ds = int(deps["n_features"][ds])
+        dn_ds = compute_dn(d0_ds, "N100")
+        for sz_a, sz_b in size_pairs:
+            pair_jacc, pair_ov, pair_rho = [], [], []
+            pair_ret_a, pair_ret_b, pair_rej_a, pair_rej_b = [], [], [], []
+            for s in seeds:
+                pa = rf_sel_cache.get((ds, sz_a, s))
+                pb = rf_sel_cache.get((ds, sz_b, s))
+                if pa is None or pb is None:
+                    continue
+                sa = set(int(x) for x in pa["selected_indices"])
+                sb = set(int(x) for x in pb["selected_indices"])
+                inter = len(sa & sb)
+                union = len(sa | sb)
+                jacc = (inter / union) if union > 0 else 0.0
+                ov_frac = (inter / d0_ds) if d0_ds > 0 else 0.0
+                rho = _spearman_rank_corr(pa["rf_importances"], pb["rf_importances"])
+                ret_a = float(pa["diagnostics"]["original_retention"])
+                ret_b = float(pb["diagnostics"]["original_retention"])
+                rej_a = float(pa["diagnostics"]["noise_rejection"])
+                rej_b = float(pb["diagnostics"]["noise_rejection"])
+                pair_jacc.append(jacc)
+                pair_ov.append(ov_frac)
+                if rho is not None:
+                    pair_rho.append(rho)
+                pair_ret_a.append(ret_a)
+                pair_ret_b.append(ret_b)
+                pair_rej_a.append(rej_a)
+                pair_rej_b.append(rej_b)
+                rf_stability_rows.append({
+                    "row_type": "per_seed",
+                    "dataset": ds,
+                    "transition": f"{sz_a}_to_{sz_b}",
+                    "size_from": sz_a,
+                    "size_to": sz_b,
+                    "repeat_seed": str(s),
+                    "n_pairs": 1,
+                    "d0": d0_ds,
+                    "dn": dn_ds,
+                    "topk_overlap_frac_mean": ov_frac,
+                    "topk_overlap_frac_sd": None,
+                    "jaccard_topk_mean": jacc,
+                    "jaccard_topk_sd": None,
+                    "spearman_rho_importances_mean": rho,
+                    "spearman_rho_importances_sd": None,
+                    "original_retention_from_mean": ret_a,
+                    "original_retention_to_mean": ret_b,
+                    "noise_rejection_from_mean": rej_a,
+                    "noise_rejection_to_mean": rej_b,
+                })
+            if pair_jacc:
+                ov_s, jac_s, rho_s = aggregate_mean_sd(pair_ov), aggregate_mean_sd(pair_jacc), aggregate_mean_sd(pair_rho)
+                ra_s, rb_s = aggregate_mean_sd(pair_ret_a), aggregate_mean_sd(pair_ret_b)
+                ja_s, jb_s = aggregate_mean_sd(pair_rej_a), aggregate_mean_sd(pair_rej_b)
+                rf_stability_rows.append({
+                    "row_type": "summary_mean_sd",
+                    "dataset": ds,
+                    "transition": f"{sz_a}_to_{sz_b}",
+                    "size_from": sz_a,
+                    "size_to": sz_b,
+                    "repeat_seed": "ALL",
+                    "n_pairs": jac_s["n"],
+                    "d0": d0_ds,
+                    "dn": dn_ds,
+                    "topk_overlap_frac_mean": ov_s["mean"],
+                    "topk_overlap_frac_sd": ov_s["sd"],
+                    "jaccard_topk_mean": jac_s["mean"],
+                    "jaccard_topk_sd": jac_s["sd"],
+                    "spearman_rho_importances_mean": rho_s["mean"],
+                    "spearman_rho_importances_sd": rho_s["sd"],
+                    "original_retention_from_mean": ra_s["mean"],
+                    "original_retention_to_mean": rb_s["mean"],
+                    "noise_rejection_from_mean": ja_s["mean"],
+                    "noise_rejection_to_mean": jb_s["mean"],
+                })
+
     logical_cols = [
         "run_id", "is_source_reference", "is_alias", "source_study", "source_run_id", "source_config_id", "source_commit",
         "source_scientific_cell_key", "source_execution_key", "source_artifact_sha256", "dataset", "openml_id", "size",
@@ -3268,6 +3795,10 @@ def analyze_block_e3_results(
         write_csv_atomic(safe_summary_dir / "paired_degradation_and_deltas_e3.csv", list(paired_rows[0].keys()), paired_rows)
     if diag_rows:
         write_csv_atomic(safe_summary_dir / "diagnostics_and_runtime_e3.csv", list(diag_rows[0].keys()), diag_rows)
+    if cross_size_rows:
+        write_csv_atomic(safe_summary_dir / "cross_size_paired_changes_e3.csv", list(cross_size_rows[0].keys()), cross_size_rows)
+    if rf_stability_rows:
+        write_csv_atomic(safe_summary_dir / "rf_ranking_stability_e3.csv", list(rf_stability_rows[0].keys()), rf_stability_rows)
     write_csv_atomic(safe_summary_dir / "missing_and_conflicts_report.csv", ["issue_type", "file", "detail"], issues)
 
     if summary_rows and paired_rows and diag_rows:
@@ -3296,6 +3827,8 @@ def analyze_block_e3_results(
         "study": "extended",
         "study_block": "e3",
         "config_id": manifest["config_id"],
+        "provenance_verification_mode": "historical_archived_metadata",
+        "actual_raw_snapshot_verified_during_analysis": False,
         "matrix_completeness": "COMPLETE" if is_complete else "PARTIAL",
         "audit_status": audit_status,
         "expected_new_records": 72,

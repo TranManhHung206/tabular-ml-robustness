@@ -959,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--freeze-manifest", required=True, help="Path to block-scoped freeze manifest JSON.")
     parser.add_argument("--raw-dir", default=None, help="Relative raw dir inside block output_root.")
     parser.add_argument("--out-dir", default=None, help="Relative output dir inside block output_root.")
+    parser.add_argument("--figures-dir", default=None, help="Relative figures dir inside block output_root (Block E3).")
     return parser
 
 
@@ -967,10 +968,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg_path = Path(args.config) if args.config else Path(f"configs/extension_{args.block}.yaml")
     cfg = load_extension_config(cfg_path)
+    extra_kwargs: dict[str, Any] = {}
     if args.block == "a":
         analyzer_fn = analyze_block_a_results
     elif args.block == "e3":
         analyzer_fn = analyze_block_e3_results
+        if args.figures_dir is not None:
+            extra_kwargs["figures_dir"] = args.figures_dir
     else:
         analyzer_fn = analyze_block_e4_results
     summary = analyzer_fn(
@@ -978,6 +982,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg=cfg,
         raw_dir=args.raw_dir,
         out_dir=args.out_dir,
+        **extra_kwargs,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

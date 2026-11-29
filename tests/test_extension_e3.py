@@ -360,8 +360,11 @@ def _patch_openml_fetch(monkeypatch, raw_frames: dict[str, tuple]) -> None:
 
 def test_e3_dry_run_counts_and_config_unfrozen() -> None:
     cfg = load_extension_config("configs/extension_e3.yaml")
-    assert cfg["frozen"] is False
-    assert cfg["execution"]["approved_environments"] == []
+    assert isinstance(cfg["frozen"], bool)
+    if cfg["frozen"]:
+        assert len(cfg["execution"]["approved_environments"]) >= 1
+    else:
+        assert cfg["execution"]["approved_environments"] == []
     summary = summarize_extension_block_matrix(cfg)
     assert (
         summary["unique_new_predictor_fits"],
@@ -383,12 +386,14 @@ def test_e3_dry_run_counts_and_config_unfrozen() -> None:
 
 
 def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analysis(tmp_path: Path, monkeypatch) -> None:
-    setup = _prepare_temp_e3_repo(tmp_path, frozen=True)
+    setup = _prepare_temp_e3_repo(tmp_path, frozen=False)
     _patch_openml_fetch(monkeypatch, setup["raw_frames"])
-    cfg = setup["cfg"]
+    cfg_unfrozen = setup["cfg"]
 
-    # 1. Full source audit (integrity + nested subsets + row-aligned noise bridge + 48 logical 10k refs)
-    audit = ext_e3_mod.audit_e3_core_10k_sources(cfg, repo_root=tmp_path, include_test_noise_check=False)
+    # 1. Pre-freeze full source audit (writes integrity + nested subsets + row-aligned noise bridge + 48 logical 10k refs)
+    audit = ext_e3_mod.audit_e3_core_10k_sources(
+        cfg_unfrozen, repo_root=tmp_path, include_test_noise_check=False, allow_write_manifests=True
+    )
     assert audit["status"] == "PASS"
     assert audit["verified_counts"]["unique_10k_source_records"] == "36/36"
     assert audit["verified_counts"]["n0_alias_10k_references"] == "12/12"
@@ -396,8 +401,15 @@ def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analy
     assert audit["noise_bridge_status"] == "PASS"
     assert audit["full_pool_integrity_status"] == "PASS"
 
-    nb_report = json.loads((tmp_path / "results/extended/e3/manifests/noise_bridge_verification.json").read_text(encoding="utf-8"))
+    pre_nb_path = tmp_path / "results/extended/e3/manifests/noise_bridge_verification.json"
+    pre_nb_bytes = pre_nb_path.read_bytes()
+    nb_report = json.loads(pre_nb_bytes.decode("utf-8"))
     assert nb_report["test_noise_generated_any"] is False
+
+    # Freeze config cleanly after pre-freeze audit
+    cfg = copy.deepcopy(cfg_unfrozen)
+    cfg["frozen"] = True
+    cfg["execution"]["approved_environments"] = [setup["env_meta"]["environment_id"]]
 
     # 2. Validation-only 4-config full-data benchmark (seed=42, zero test eval/noise)
     bench = ext_e3_mod.run_block_e3_benchmark(cfg, device="cpu", repo_root=tmp_path)
@@ -414,6 +426,7 @@ def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analy
 
     # 3. Live Freeze & Full 72-fit Final Execution + Idempotent Resume + Full Analysis (144 rows)
     deps = ext_e3_mod.collect_block_e3_dependency_fingerprints(cfg, repo_root=tmp_path)
+    assert pre_nb_path.read_bytes() == pre_nb_bytes
     scope = build_block_e3_freeze_scope(cfg, subset_counts_by_dataset=deps["subset_counts"])
     manifest = generate_extension_freeze_manifest(
         cfg=cfg,
@@ -428,15 +441,21 @@ def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analy
     write_json_atomic(mpath, manifest)
 
     batch = ext_e3_mod.run_block_e3_final(
-        cfg=cfg, freeze_manifest_path=mpath, device="cpu", run_all=True, resume=False, batch_id="E3-All", repo_root=tmp_path
+        cfg=cfg, freeze_manifest_path=mpath, device="cpu", seeds=[42, 21, 84], resume=False, batch_id="E3-All", repo_root=tmp_path
     )
     assert batch["batch_complete"] is True
     assert batch["summary"]["expected_cells"] == 72
     assert batch["summary"]["successful_new_runs"] == 72
     assert batch["summary"]["new_rf_fits"] == 12
 
+    # Check post-authorization final test-noise verification was written separately and pre-freeze manifest is untouched
+    assert pre_nb_path.read_bytes() == pre_nb_bytes
+    final_nb = json.loads((tmp_path / "results/extended/e3/manifests/noise_bridge_final_verification.json").read_text(encoding="utf-8"))
+    assert final_nb["status"] == "PASS"
+    assert final_nb["core_test_noise_match_count"] == "6/6"
+
     resume_batch = ext_e3_mod.run_block_e3_final(
-        cfg=cfg, freeze_manifest_path=mpath, device="cpu", run_all=True, resume=True, batch_id="E3-Resume", repo_root=tmp_path
+        cfg=cfg, freeze_manifest_path=mpath, device="cpu", seeds=[42, 21, 84], resume=True, batch_id="E3-Resume", repo_root=tmp_path
     )
     assert resume_batch["batch_complete"] is True
     assert resume_batch["summary"]["valid_resumed_runs"] == 72
@@ -456,6 +475,8 @@ def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analy
     ana = ext_e3_mod.analyze_block_e3_results(mpath, cfg=cfg, repo_root=tmp_path)
     assert ana["audit_status"] == "FULL_MATRIX_PASS"
     assert ana["matrix_completeness"] == "COMPLETE"
+    assert ana["provenance_verification_mode"] == "historical_archived_metadata"
+    assert ana["actual_raw_snapshot_verified_during_analysis"] is False
     assert ana["n_new_unique_records"] == 72
     assert ana["n_new_rf_selector_fits"] == 12
     assert ana["n_new_selected_feature_jsons"] == 24
@@ -464,6 +485,8 @@ def test_e3_synthetic_end_to_end_subsets_bridge_benchmark_final_resume_and_analy
     assert ana["n_source_core_alias_references"] == 12
     assert ana["n_logical_rows"] == 144
     assert ana["n_blocking_issues"] == 0
+    assert (tmp_path / "results/extended/e3/summary/cross_size_paired_changes_e3.csv").exists()
+    assert (tmp_path / "results/extended/e3/summary/rf_ranking_stability_e3.csv").exists()
     assert len(list((tmp_path / "results/extended/e3/figures").glob("fig*_extE3_*.png"))) == 3
 
 
@@ -471,6 +494,10 @@ def test_e3_negative_tampering_contracts(tmp_path: Path, monkeypatch) -> None:
     setup = _prepare_temp_e3_repo(tmp_path, frozen=False)
     _patch_openml_fetch(monkeypatch, setup["raw_frames"])
     cfg_unfrozen = setup["cfg"]
+
+    # Generate pre-freeze manifests first (E3-F2)
+    pre = ext_e3_mod.audit_e3_core_10k_sources(cfg_unfrozen, repo_root=tmp_path, allow_write_manifests=True)
+    assert pre["status"] == "PASS"
 
     # 1. frozen=False blocks live freeze manifest generation
     deps = ext_e3_mod.collect_block_e3_dependency_fingerprints(cfg_unfrozen, repo_root=tmp_path)
@@ -542,9 +569,13 @@ def test_e3_negative_tampering_contracts(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_e3_wrong_n_train_rejected_by_both_resume_and_analyzer(tmp_path: Path, monkeypatch) -> None:
-    setup = _prepare_temp_e3_repo(tmp_path, frozen=True)
+    setup = _prepare_temp_e3_repo(tmp_path, frozen=False)
     _patch_openml_fetch(monkeypatch, setup["raw_frames"])
-    cfg = setup["cfg"]
+    cfg_unfrozen = setup["cfg"]
+    assert ext_e3_mod.audit_e3_core_10k_sources(cfg_unfrozen, repo_root=tmp_path, allow_write_manifests=True)["status"] == "PASS"
+    cfg = copy.deepcopy(cfg_unfrozen)
+    cfg["frozen"] = True
+    cfg["execution"]["approved_environments"] = [setup["env_meta"]["environment_id"]]
     deps = ext_e3_mod.collect_block_e3_dependency_fingerprints(cfg, repo_root=tmp_path)
     scope = build_block_e3_freeze_scope(cfg, subset_counts_by_dataset=deps["subset_counts"])
     manifest = generate_extension_freeze_manifest(cfg, [setup["env_meta"]["environment_id"]], "docs/EXTENSION_DECISIONS.md#T", "Lead", deps, scope, repo_root=tmp_path)
@@ -557,6 +588,8 @@ def test_e3_wrong_n_train_rejected_by_both_resume_and_analyzer(tmp_path: Path, m
     raw_dir = tmp_path / "results/extended/e3/raw"
     csv_p = sorted(raw_dir.glob("extE3_MiniBooNE_E3_5k_mlp_N0_seed42__*.csv"))[0]
     meta_obj = json.loads(csv_p.with_name(f"{csv_p.stem}.meta.json").read_text(encoding="utf-8"))
+    assert isinstance(meta_obj.get("runtime_telemetry"), dict)
+    assert meta_obj["runtime_telemetry"]["cell_wall_clock_seconds"] >= 0.0
 
     # Tamper CSV n_train from 50 to 51 -> both resume and analyzer must reject!
     with csv_p.open(encoding="utf-8") as f:
@@ -612,3 +645,100 @@ def test_isolated_historical_block_a_and_block_e4_regression(tmp_path: Path) -> 
         assert res["audit_status"] == "FULL_MATRIX_PASS"
         real_audit = json.loads((root / f"results/extended/{blk}/summary/audit_summary.json").read_text(encoding="utf-8"))
         assert res["audit_status"] == real_audit["audit_status"]
+
+
+def test_e3_remediation_f1_f2_f3_contracts(tmp_path: Path, monkeypatch) -> None:
+    setup = _prepare_temp_e3_repo(tmp_path, frozen=False)
+    _patch_openml_fetch(monkeypatch, setup["raw_frames"])
+    cfg_unfrozen = setup["cfg"]
+    assert ext_e3_mod.audit_e3_core_10k_sources(cfg_unfrozen, repo_root=tmp_path, allow_write_manifests=True)["status"] == "PASS"
+
+    cfg = copy.deepcopy(cfg_unfrozen)
+    cfg["frozen"] = True
+    cfg["execution"]["approved_environments"] = [setup["env_meta"]["environment_id"]]
+
+    # E3-F2: frozen config forbids allow_write_manifests=True
+    with pytest.raises(ValueError, match="allow_write_manifests"):
+        ext_e3_mod.audit_e3_core_10k_sources(cfg, repo_root=tmp_path, allow_write_manifests=True)
+
+    manifests_dir = tmp_path / "results/extended/e3/manifests"
+    watched_files = [
+        manifests_dir / "full_pool_integrity_audit.json",
+        manifests_dir / "subsets_MiniBooNE.json",
+        manifests_dir / "subsets_jannis.json",
+        manifests_dir / "noise_bridge_verification.json",
+        manifests_dir / "core_10k_source_equivalence_audit.json",
+    ]
+    before_bytes = {p.name: p.read_bytes() for p in watched_files}
+
+    deps = ext_e3_mod.collect_block_e3_dependency_fingerprints(cfg, repo_root=tmp_path)
+    scope = build_block_e3_freeze_scope(cfg, subset_counts_by_dataset=deps["subset_counts"])
+    manifest = generate_extension_freeze_manifest(cfg, [setup["env_meta"]["environment_id"]], "docs/EXTENSION_DECISIONS.md#F2", "Lead", deps, scope, repo_root=tmp_path)
+    mpath = manifests_dir / "freeze_manifest_e3.json"
+    write_json_atomic(mpath, manifest)
+
+    # Read-only audit/collection did not touch pre-freeze manifests
+    assert {p.name: p.read_bytes() for p in watched_files} == before_bytes
+
+    # E3-F1: reject validation_mode != "live" BEFORE dataset access or manifest checks, and reject ambiguous/empty/duplicate seed specs
+    with pytest.raises(ValueError, match="validation_mode='live'"):
+        ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", seed=42, validation_mode="historical", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="not both"):
+        ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", seed=42, seeds=[42], repo_root=tmp_path)
+    with pytest.raises(ValueError, match="Duplicate seeds"):
+        ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", seeds=[42, 42], repo_root=tmp_path)
+    with pytest.raises(ValueError, match="Explicit seed scope required"):
+        ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", repo_root=tmp_path)
+
+    # E3-F2: Missing required pre-freeze manifest fails closed when allow_write_manifests=False
+    sub_mb_p = manifests_dir / "subsets_MiniBooNE.json"
+    sub_mb_tmp = manifests_dir / "subsets_MiniBooNE.json.bak"
+    sub_mb_p.rename(sub_mb_tmp)
+    try:
+        missing_audit = ext_e3_mod.audit_e3_core_10k_sources(cfg, repo_root=tmp_path, allow_write_manifests=False)
+        assert missing_audit["status"] == "FAIL"
+    finally:
+        sub_mb_tmp.rename(sub_mb_p)
+
+    # E3-F2: Tampered Core N100 test sidecar fingerprint fails BEFORE any final run and leaves raw_dir empty & pre-freeze untouched
+    core_meta_p = sorted((tmp_path / "results/raw").glob("MiniBooNE_E2_mlp_N100_seed42__*.meta.json"))[0]
+    orig_meta_text = core_meta_p.read_text(encoding="utf-8")
+    tampered_meta = json.loads(orig_meta_text)
+    tampered_meta["noise_fingerprint"]["test"] = "deadbeef00000000"
+    core_meta_p.write_text(json.dumps(tampered_meta, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="E3 source audit failed"):
+        ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", seeds=[42], repo_root=tmp_path)
+    with pytest.raises(ValueError, match="final test-noise verification"):
+        ext_e3_mod.verify_e3_final_test_noise_bridge(cfg, manifest, repo_root=tmp_path)
+    assert list((tmp_path / "results/extended/e3/raw").glob("*.csv")) == []
+    assert (manifests_dir / "noise_bridge_verification.json").read_bytes() == before_bytes["noise_bridge_verification.json"]
+    assert json.loads((manifests_dir / "noise_bridge_final_verification.json").read_text(encoding="utf-8"))["status"] == "FAIL"
+    core_meta_p.write_text(orig_meta_text, encoding="utf-8")
+
+    # Now execute partial Batch (seed=42) legitimately
+    batch1 = ext_e3_mod.run_block_e3_final(cfg, mpath, device="cpu", seeds=[42], repo_root=tmp_path)
+    assert batch1["batch_complete"] is True
+    assert batch1["summary"]["successful_new_runs"] == 24
+    assert (manifests_dir / "noise_bridge_verification.json").read_bytes() == before_bytes["noise_bridge_verification.json"]
+
+    # E3-F3: Offline analysis without OpenML downloads + isolated custom figures_dir
+    def _no_openml(*args, **kwargs):
+        raise AssertionError("OpenML fetch must NOT be called during offline historical analysis!")
+
+    monkeypatch.setattr(ext_e3_mod, "fetch_openml_dataset", _no_openml)
+    monkeypatch.setattr(data_mod, "fetch_openml_dataset", _no_openml)
+
+    ana_custom = ext_e3_mod.analyze_block_e3_results(
+        mpath,
+        cfg=cfg,
+        out_dir="results/extended/e3/summary_batch1_isolated",
+        repo_root=tmp_path,
+    )
+    assert ana_custom["audit_status"] == "PARTIAL_BATCH_VALID"
+    assert ana_custom["provenance_verification_mode"] == "historical_archived_metadata"
+    assert ana_custom["actual_raw_snapshot_verified_during_analysis"] is False
+    assert Path(ana_custom["figures_dir"]).name == "figures"
+    assert Path(ana_custom["figures_dir"]).parent.name == "summary_batch1_isolated"
+    assert not (tmp_path / "results/extended/e3/figures").exists()
+    assert (tmp_path / "results/extended/e3/summary_batch1_isolated/cross_size_paired_changes_e3.csv").exists()
+    assert (tmp_path / "results/extended/e3/summary_batch1_isolated/rf_ranking_stability_e3.csv").exists()
