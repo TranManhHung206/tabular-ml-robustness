@@ -981,7 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             figures_dir=args.figures_dir,
         )
         print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return 0
+        return 0 if summary.get("audit_status") == "FULL_INTEGRATED_PASS" else 1
 
     if not args.freeze_manifest:
         parser.error(f"--freeze-manifest is required for --block {args.block}.")

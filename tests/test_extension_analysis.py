@@ -71,7 +71,69 @@ def test_x5_c1_rejects_contradictory_patience_and_missing_sources_fail_closed(tm
         ext_ana_mod.analyze_integrated_study(repo_root=tmp_path)
 
 
+def test_x5_c2_not_verified_blocks_full_integrated_pass_unit(tmp_path: Path) -> None:
+    """Release-readiness guard: X5-C2 NOT_VERIFIED or FAIL must never yield FULL_INTEGRATED_PASS."""
+    c1_pass = {"check_id": "X5-C1", "status": "PASS"}
+    c2_pass = {"check_id": "X5-C2", "status": "PASS"}
+    c2_not_ver = {"check_id": "X5-C2", "status": "NOT_VERIFIED", "reason": "missing inventory"}
+
+    assert ext_ana_mod._determine_integrated_audit_status(c1_pass, c2_pass, []) == "FULL_INTEGRATED_PASS"
+    assert (
+        ext_ana_mod._determine_integrated_audit_status(c1_pass, c2_not_ver, [])
+        == "INCOMPLETE_AUDIT_X5_C2_NOT_VERIFIED"
+    )
+    assert (
+        ext_ana_mod._determine_integrated_audit_status(c1_pass, c2_pass, [{"issue_type": "x"}])
+        == "INTEGRATED_AUDIT_ISSUES_DETECTED"
+    )
+
+    # Verify verify_x5_c2_batch1_log_prefix returns NOT_VERIFIED when inventory missing or prefix corrupted
+    res_missing = ext_ana_mod.verify_x5_c2_batch1_log_prefix(tmp_path, "extcfg_e3_6188a6387f22")
+    assert res_missing["status"] == "NOT_VERIFIED"
+    assert ext_ana_mod._determine_integrated_audit_status(c1_pass, res_missing, []) != "FULL_INTEGRATED_PASS"
+
+    log_p = tmp_path / "results/extended/e3/logs/execution_batch_log.jsonl"
+    inv_p = tmp_path / "results/extended/logs/block_e3_batch1_artifact_inventory.json"
+    log_p.parent.mkdir(parents=True, exist_ok=True)
+    inv_p.parent.mkdir(parents=True, exist_ok=True)
+    log_p.write_text('{"corrupt": true}\n', encoding="utf-8")
+    inv_p.write_text(
+        json.dumps({
+            "files": {
+                "results/extended/e3/logs/execution_batch_log.jsonl": {
+                    "size_bytes": 10,
+                    "sha256": "0" * 64,
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    res_bad_prefix = ext_ana_mod.verify_x5_c2_batch1_log_prefix(tmp_path, "extcfg_e3_6188a6387f22")
+    assert res_bad_prefix["status"] == "NOT_VERIFIED"
+    assert ext_ana_mod._determine_integrated_audit_status(c1_pass, res_bad_prefix, []) != "FULL_INTEGRATED_PASS"
+
+
+def test_x5_isolated_out_dir_guard(tmp_path: Path) -> None:
+    """Allow isolated integrated_* output directories while blocking core/block overwrite paths."""
+    p_orig = ext_ana_mod._resolve_safe_integrated_output_dir(None, repo_root=tmp_path)
+    assert p_orig == (tmp_path / "results/extended/integrated").resolve()
+    p_rev = ext_ana_mod._resolve_safe_integrated_output_dir("results/extended/integrated_rev1", repo_root=tmp_path)
+    assert p_rev == (tmp_path / "results/extended/integrated_rev1").resolve()
+
+    for bad_dir in (
+        "results/extended/a",
+        "results/extended/e3",
+        "results/extended/e4",
+        "results/extended/logs",
+        "results/raw",
+        "../outside",
+    ):
+        with pytest.raises(ValueError):
+            ext_ana_mod._resolve_safe_integrated_output_dir(bad_dir, repo_root=tmp_path)
+
+
 def test_x5_offline_integrated_analysis_on_copied_real_archives(tmp_path: Path, monkeypatch) -> None:
+    """Archive-dependent integration test: skips on a clean git clone lacking gitignored results/."""
     root = Path(".").resolve()
     req_manifests = [
         root / "results/manifests/freeze_manifest.json",
@@ -161,6 +223,27 @@ def test_x5_offline_integrated_analysis_on_copied_real_archives(tmp_path: Path, 
     assert int(comb_drf["n_dataset_condition_cells"]) == 15
     assert int(comb_drf["mean_positive_cells"]) + int(comb_drf["mean_negative_cells"]) + int(comb_drf["mean_zero_cells"]) == 15
     assert int(comb_drf["mean_negative_cells"]) >= 1
+
+    # Targeted negative test: missing Batch 1 inventory (X5-C2 NOT_VERIFIED) must block FULL_INTEGRATED_PASS & return CLI exit 1
+    b1_inv = tmp_path / "results/extended/logs/block_e3_batch1_artifact_inventory.json"
+    b1_backup = b1_inv.read_bytes()
+    b1_inv.unlink()
+    try:
+        incomplete_summary = ext_ana_mod.analyze_integrated_study(
+            repo_root=tmp_path,
+            out_dir="results/extended/integrated_rev1",
+        )
+        assert incomplete_summary["x5_c2_batch1_prefix_verification"]["status"] == "NOT_VERIFIED"
+        assert incomplete_summary["audit_status"] == "INCOMPLETE_AUDIT_X5_C2_NOT_VERIFIED"
+        assert incomplete_summary["output_dir"] == "results/extended/integrated_rev1"
+
+        import analyze_extension as cli_mod
+
+        monkeypatch.chdir(tmp_path)
+        rc = cli_mod.main(["--block", "integrated", "--out-dir", "results/extended/integrated_rev1"])
+        assert rc == 1
+    finally:
+        b1_inv.write_bytes(b1_backup)
 
     # Negative test: corrupting one historical E4 record MUST fail closed rather than silently exclude
     one_e4_csv = sorted((tmp_path / "results/extended/e4/raw").glob("*.csv"))[0]

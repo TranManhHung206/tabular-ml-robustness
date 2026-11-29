@@ -1556,6 +1556,8 @@ INTEGRATED_INVENTORY_DIRS: tuple[tuple[str, str], ...] = (
 
 def resolve_default_external_integrated_backup(
     repo_root: Path | None = None,
+    *,
+    filename: str = "CS114_ML_Extension_Integrated_Handoff_X5.zip",
 ) -> Path | None:
     """Resolve optional sibling/env integrated X5 external backup ZIP path without hardcoding host paths."""
     env_override = os.environ.get("CS114_INTEGRATED_BACKUP_ZIP", "").strip()
@@ -1565,36 +1567,41 @@ def resolve_default_external_integrated_backup(
     ext_dir = root.parent / f"{root.name}_extension_backup"
     if not ext_dir.exists():
         return None
-    exact = ext_dir / "CS114_ML_Extension_Integrated_Handoff_X5.zip"
+    exact = ext_dir / filename
     if exact.exists():
         return exact
-    matches = sorted(ext_dir.glob("CS114_ML_Extension_Integrated_Handoff_*.zip"))
-    return matches[0] if len(matches) == 1 else None
+    if filename == "CS114_ML_Extension_Integrated_Handoff_X5.zip":
+        matches = sorted(ext_dir.glob("CS114_ML_Extension_Integrated_Handoff_*.zip"))
+        return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def build_integrated_artifact_inventory(
     repo_root: Path | None = None,
     external_backup_path: Path | None | Any = _AUTO_EXTERNAL_BACKUP,
+    *,
+    tracked_rel_dir: str = "results/extended/integrated",
+    study_block_label: str = "integrated",
+    backup_filename: str = "CS114_ML_Extension_Integrated_Handoff_X5.zip",
 ) -> dict[str, Any]:
-    """Compute immutable SHA-256 inventory across all integrated X5 deliverables and external backup."""
+    """Compute immutable SHA-256 inventory across an integrated X5 output dir and its external backup."""
     root = (repo_root or Path.cwd()).resolve()
+    safe_dir = resolve_safe_extension_path(tracked_rel_dir, "results/extended", repo_root=root)
+    rel_clean = to_repo_relative_posix(safe_dir, repo_root=root)
     entries: dict[str, dict[str, Any]] = {}
 
-    for cat, rel_dir in INTEGRATED_INVENTORY_DIRS:
-        dir_path = root / rel_dir
-        if not dir_path.exists():
-            continue
-        for fp in sorted(dir_path.rglob("*")):
+    if safe_dir.exists():
+        for fp in sorted(safe_dir.rglob("*")):
             if fp.is_file():
                 rel_key = fp.relative_to(root).as_posix()
                 entries[rel_key] = {
-                    "category": cat,
+                    "category": "integrated_outputs",
                     "size_bytes": fp.stat().st_size,
                     "sha256": _sha256_file(fp),
                 }
 
     resolved_ext: Path | None = (
-        resolve_default_external_integrated_backup(repo_root=root)
+        resolve_default_external_integrated_backup(repo_root=root, filename=backup_filename)
         if external_backup_path is _AUTO_EXTERNAL_BACKUP
         else external_backup_path
     )
@@ -1609,8 +1616,8 @@ def build_integrated_artifact_inventory(
     return {
         "inventory_version": "1.0",
         "study": "extended",
-        "study_block": "integrated",
-        "tracked_dirs": [d for _, d in INTEGRATED_INVENTORY_DIRS],
+        "study_block": study_block_label,
+        "tracked_dirs": [rel_clean],
         "integrated_file_count": len(entries),
         "files": entries,
         "external_backup": external_entry,
@@ -1624,16 +1631,28 @@ def verify_integrated_artifact_inventory(
 ) -> dict[str, Any]:
     """Verify read-only integrated X5 artifacts and external backup against saved SHA-256 inventory."""
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    tracked_dirs = baseline.get("tracked_dirs") or ["results/extended/integrated"]
+    tracked_rel_dir = str(tracked_dirs[0])
+    study_block_label = str(baseline.get("study_block", "integrated"))
+    base_ext = baseline.get("external_backup")
+    backup_filename = (
+        Path(base_ext["path"]).name
+        if isinstance(base_ext, dict) and base_ext.get("path")
+        else "CS114_ML_Extension_Integrated_Handoff_X5.zip"
+    )
     if external_backup_path is _AUTO_EXTERNAL_BACKUP:
-        ext_arg = resolve_default_external_integrated_backup(repo_root=repo_root)
-        if ext_arg is None and baseline.get("external_backup"):
-            ext_arg = Path(baseline["external_backup"]["path"])
+        ext_arg = resolve_default_external_integrated_backup(repo_root=repo_root, filename=backup_filename)
+        if ext_arg is None and isinstance(base_ext, dict) and base_ext.get("path"):
+            ext_arg = Path(base_ext["path"])
     else:
         ext_arg = external_backup_path
 
     current = build_integrated_artifact_inventory(
         repo_root=repo_root,
         external_backup_path=ext_arg,
+        tracked_rel_dir=tracked_rel_dir,
+        study_block_label=study_block_label,
+        backup_filename=backup_filename,
     )
     base_files = baseline.get("files", {})
     cur_files = current.get("files", {})

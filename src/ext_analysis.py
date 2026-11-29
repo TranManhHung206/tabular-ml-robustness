@@ -18,6 +18,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import NullFormatter
 import numpy as np
 import yaml
 
@@ -1099,8 +1100,8 @@ def _plot_integrated_figures(
     figures_dir.mkdir(parents=True, exist_ok=True)
     saved: list[str] = []
 
-    # Fig 1: E1 Clean Pruning Across 5 Datasets (Core vs Block A marked)
-    fig1, ax1 = plt.subplots(figsize=(9.5, 4.8))
+    # Fig 1: E1 Clean Pruning Across 5 Datasets (zero-based bar axis)
+    fig1, ax1 = plt.subplots(figsize=(9.8, 5.0))
     x1 = np.arange(len(e1_e2_datasets))
     w = 0.19
     e1_lkp = {(r["dataset"], r["model"]): r for r in summary_e1}
@@ -1111,20 +1112,21 @@ def _plot_integrated_figures(
         ax1.bar(x1 + (idx - 1.5) * w, means, w, yerr=sds, capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
     ax1.set_xticks(x1)
     ax1.set_xticklabels([f"{ds}\n({'Core' if cohort_by_ds[ds] == 'core' else 'Ext-A'})" for ds in e1_e2_datasets])
-    ax1.set_ylabel("Test Accuracy (proportion, Mean ± SD)")
-    ax1.set_ylim(0.50, 1.02)
+    ax1.set_ylabel("Test Accuracy (proportion, Mean ± Sample SD, n=3)")
+    ax1.set_ylim(0.0, 1.14)
+    ax1.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax1.set_title("Integrated E1: Clean Feature Pruning Across 5 Datasets (k = ceil(0.7·d0); Final n=3 seeds)")
     ax1.axvline(len([d for d in e1_e2_datasets if cohort_by_ds[d] == "core"]) - 0.5, color="gray", linestyle="--", linewidth=1)
-    ax1.legend(loc="lower left", fontsize=8)
+    ax1.legend(loc="upper center", ncol=4, fontsize=8, frameon=True)
     ax1.grid(axis="y", alpha=0.3)
     fig1.tight_layout()
     f1 = figures_dir / "fig1_integrated_e1_clean_pruning_5ds.png"
-    fig1.savefig(f1, dpi=150)
+    fig1.savefig(f1, dpi=150, bbox_inches="tight")
     plt.close(fig1)
     saved.append(f1.name)
 
     # Fig 2: E2 Noise Robustness Curves Across 5 Datasets (eye_movements failure case included)
-    fig2, axes2 = plt.subplots(1, len(e1_e2_datasets), figsize=(3.4 * len(e1_e2_datasets), 4.2), sharey=False)
+    fig2, axes2 = plt.subplots(1, len(e1_e2_datasets), figsize=(3.5 * len(e1_e2_datasets), 4.3), sharey=False)
     if len(e1_e2_datasets) == 1:
         axes2 = [axes2]
     xs_noise = [NOISE_PCT[c] for c in NOISE_ORDER]
@@ -1140,98 +1142,134 @@ def _plot_integrated_figures(
         ax.set_xlabel("Added Noise (% of d0)")
         ax.set_xticks(xs_noise)
         ax.grid(True, alpha=0.3)
-    axes2[0].set_ylabel("Test Accuracy (Mean ± SD, n=3)")
-    axes2[0].legend(fontsize=7, loc="lower left")
-    fig2.suptitle("Integrated E2: Noise Robustness Stress Test Across All 5 Datasets (Final Results, Mean ± Sample SD)", y=1.02)
+    axes2[0].set_ylabel("Test Accuracy (Mean ± Sample SD, n=3)")
+    axes2[0].legend(fontsize=7.2, loc="lower left")
+    fig2.suptitle("Integrated E2: Noise Robustness Stress Test Across 5 Datasets (Mean ± Sample SD, n=3)", y=1.02)
     fig2.tight_layout()
     f2 = figures_dir / "fig2_integrated_e2_robustness_5ds.png"
     fig2.savefig(f2, dpi=150, bbox_inches="tight")
     plt.close(fig2)
     saved.append(f2.name)
 
-    # Fig 3: E2 Paired Delta_RF & RF Original Retention across 5 datasets
-    fig3, (ax3a, ax3b) = plt.subplots(1, 2, figsize=(12.0, 4.6))
+    # Fig 3: E2 Paired Δ_RF, Paired Δ_Ranking, and RF Original Feature Retention vs Per-Condition Expected Random
+    fig3, (ax3a, ax3b, ax3c) = plt.subplots(1, 3, figsize=(17.2, 4.8))
     p_lkp = {(r["dataset"], r["experiment"], r["condition"]): r for r in paired_e1_e2}
     d_lkp = {(r["block_view"], r["experiment"], r["dataset"], r["size_or_budget"], r["condition"], r["model"]): r for r in diag_rows}
     noisy_conds = ("N25", "N50", "N100")
+    noise_bar_colors = {"N25": "#4c72b0", "N50": "#dd8452", "N100": "#55a868"}
     x3 = np.arange(len(e1_e2_datasets))
     w3 = 0.25
+    exp_x_pts, exp_y_pts = [], []
     for i, c in enumerate(noisy_conds):
+        xpos = x3 + (i - 1) * w3
         drfs = [p_lkp[(ds, "E2", c)]["delta_vs_mlp_pp_mean"] or 0.0 for ds in e1_e2_datasets]
-        es = [p_lkp[(ds, "E2", c)]["delta_vs_mlp_pp_sd"] or 0.0 for ds in e1_e2_datasets]
-        ax3a.bar(x3 + (i - 1) * w3, drfs, w3, yerr=es, capsize=3, label=c)
+        drf_sd = [p_lkp[(ds, "E2", c)]["delta_vs_mlp_pp_sd"] or 0.0 for ds in e1_e2_datasets]
+        ax3a.bar(xpos, drfs, w3, yerr=drf_sd, capsize=3, color=noise_bar_colors[c], label=c)
+
+        drks = [p_lkp[(ds, "E2", c)]["delta_ranking_pp_mean"] or 0.0 for ds in e1_e2_datasets]
+        drk_sd = [p_lkp[(ds, "E2", c)]["delta_ranking_pp_sd"] or 0.0 for ds in e1_e2_datasets]
+        ax3b.bar(xpos, drks, w3, yerr=drk_sd, capsize=3, color=noise_bar_colors[c], label=c)
+
         rets = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["retention_mean"] or 0.0 for ds in e1_e2_datasets]
-        res = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["retention_sd"] or 0.0 for ds in e1_e2_datasets]
-        ax3b.bar(x3 + (i - 1) * w3, rets, w3, yerr=res, capsize=3, label=c)
+        ret_sd = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["retention_sd"] or 0.0 for ds in e1_e2_datasets]
+        exps = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["expected_random_retention"] for ds in e1_e2_datasets]
+        ax3c.bar(xpos, rets, w3, yerr=ret_sd, capsize=3, color=noise_bar_colors[c], label=c)
+        exp_x_pts.extend(list(xpos))
+        exp_y_pts.extend([float(v) for v in exps])
+
     ax3a.axhline(0.0, color="black", linewidth=1, linestyle=":")
     ax3a.set_xticks(x3)
-    ax3a.set_xticklabels(e1_e2_datasets)
+    ax3a.set_xticklabels(e1_e2_datasets, fontsize=8.5)
     ax3a.set_ylabel("Δ_RF = Acc(RF-Filter) − Acc(MLP) (pp)")
-    ax3a.set_title("E2 Paired Δ_RF Across 5 Datasets (Signed pp, Mean ± SD)")
+    ax3a.set_title("Panel A: E2 Paired Δ_RF (pp, Mean ± SD, n=3)", fontsize=10)
     ax3a.legend(fontsize=8)
     ax3a.grid(axis="y", alpha=0.3)
 
-    ax3b.axhline(0.5, color="#d62728", linewidth=1, linestyle="--", label="Expected Random (N100)")
+    ax3b.axhline(0.0, color="black", linewidth=1, linestyle=":")
     ax3b.set_xticks(x3)
-    ax3b.set_xticklabels(e1_e2_datasets)
-    ax3b.set_ylim(0.0, 1.08)
-    ax3b.set_ylabel("Original Feature Retention (0–1)")
-    ax3b.set_title("E2 RF-Filter Original Feature Retention vs Random Baseline")
-    ax3b.legend(fontsize=7.5)
+    ax3b.set_xticklabels(e1_e2_datasets, fontsize=8.5)
+    ax3b.set_ylabel("Δ_Ranking = Acc(RF-Filter) − Acc(Random) (pp)")
+    ax3b.set_title("Panel B: E2 Paired Δ_Ranking (pp, Mean ± SD, n=3)", fontsize=10)
+    ax3b.legend(fontsize=8)
     ax3b.grid(axis="y", alpha=0.3)
+
+    ax3c.scatter(exp_x_pts, exp_y_pts, marker="D", s=28, color="black", zorder=5, label="Expected Random (per condition)")
+    ax3c.axhline(0.5, color="#555555", linewidth=0.9, linestyle="--", label="N100 Random Reference (0.50)")
+    ax3c.set_xticks(x3)
+    ax3c.set_xticklabels(e1_e2_datasets, fontsize=8.5)
+    ax3c.set_ylim(0.0, 1.12)
+    ax3c.set_ylabel("Original Feature Retention (0–1)")
+    ax3c.set_title("Panel C: RF Retention vs Per-Condition Random Exp.", fontsize=10)
+    ax3c.legend(fontsize=7.2, loc="lower left")
+    ax3c.grid(axis="y", alpha=0.3)
+    fig3.suptitle("Integrated E2: Paired Gains (Δ_RF, Δ_Ranking) and Original Feature Retention Across 5 Datasets", y=1.02)
     fig3.tight_layout()
     f3 = figures_dir / "fig3_integrated_e2_deltas_and_diagnostics_5ds.png"
-    fig3.savefig(f3, dpi=150)
+    fig3.savefig(f3, dpi=150, bbox_inches="tight")
     plt.close(fig3)
     saved.append(f3.name)
 
-    # Fig 4: E3 Sample-Size Sensitivity (Accuracy under N100 & Signed Paired Deltas with Core 10k Anchor marked)
-    fig4, axes4 = plt.subplots(2, len(e3_datasets), figsize=(5.4 * len(e3_datasets), 7.6), squeeze=False)
+    # Fig 4: E3 Sample-Size Sensitivity (2x2 explicit ticks, no title clipping, reserved colors)
+    fig4, axes4 = plt.subplots(2, len(e3_datasets), figsize=(12.2, 8.2), squeeze=False)
     for col_i, ds in enumerate(e3_datasets):
         ax_top, ax_bot = axes4[0][col_i], axes4[1][col_i]
+        size_rows = sorted(
+            [r for r in paired_e3 if r["dataset"] == ds],
+            key=lambda r: int(r["n_train"]),
+        )
+        xtick_vals = [int(r["n_train"]) for r in size_rows]
+        xtick_lbls = [
+            f"{r['size']}{'*' if bool(r['is_10k_core_anchor']) else ''}\n({int(r['n_train']):,})"
+            for r in size_rows
+        ]
         for mod in MODEL_ORDER:
             sub = sorted([r for r in summary_e3 if r["dataset"] == ds and r["condition"] == "N100" and r["model"] == mod], key=lambda r: int(r["n_train"]))
             xs = [int(r["n_train"]) for r in sub]
             ys = [float(r["test_accuracy_mean"]) for r in sub]
             es = [float(r["test_accuracy_sd"] or 0.0) for r in sub]
             ax_top.errorbar(xs, ys, yerr=es, marker="o", capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
-        # Mark Core 10k anchor line clearly
-        ax_top.axvline(10000, color="gray", linestyle=":", linewidth=1.2, label="10k (Core Anchor)" if col_i == 0 else None)
+        ax_top.axvline(10000, color="gray", linestyle=":", linewidth=1.2, label="10k* (Core Anchor)" if col_i == 0 else None)
         ax_top.set_xscale("log")
-        ax_top.set_title(f"{ds} — E3 N100 Test Accuracy vs n_train")
-        ax_top.set_xlabel("n_train (log scale; 10k = Core Anchor)")
-        ax_top.set_ylabel("Test Accuracy (Mean ± SD)")
+        ax_top.xaxis.set_minor_formatter(NullFormatter())
+        ax_top.set_xticks(xtick_vals)
+        ax_top.set_xticklabels(xtick_lbls, fontsize=8.5)
+        ax_top.set_title(f"{ds} — N100 Test Accuracy vs Training Size", fontsize=10.5)
+        ax_top.set_xlabel("Training Sample Size (log scale; 10k* = Core Anchor)")
+        ax_top.set_ylabel("Test Accuracy (Mean ± Sample SD, n=3)")
         ax_top.grid(True, alpha=0.3)
         if col_i == 0:
-            ax_top.legend(fontsize=7.5)
+            ax_top.legend(fontsize=7.8, loc="lower right")
 
-        psub = sorted([r for r in paired_e3 if r["dataset"] == ds], key=lambda r: int(r["n_train"]))
-        xs_p = [int(r["n_train"]) for r in psub]
+        xs_p = [int(r["n_train"]) for r in size_rows]
         for km, ks, lbl, col in (
-            ("delta_rf_pp_mean", "delta_rf_pp_sd", "Δ_RF (pp)", MODEL_COLORS["rf_filter"]),
-            ("delta_ranking_pp_mean", "delta_ranking_pp_sd", "Δ_Ranking (pp)", MODEL_COLORS["xgboost"]),
-            ("degradation_mlp_pp_mean", "degradation_mlp_pp_sd", "MLP N0−N100 (pp)", MODEL_COLORS["mlp"]),
+            ("delta_rf_pp_mean", "delta_rf_pp_sd", "Δ_RF = RF − MLP (pp)", MODEL_COLORS["rf_filter"]),
+            ("delta_ranking_pp_mean", "delta_ranking_pp_sd", "Δ_Ranking = RF − Random (pp)", "#9467bd"),
+            ("degradation_mlp_pp_mean", "degradation_mlp_pp_sd", "MLP N0−N100 Degrad. (pp)", MODEL_COLORS["mlp"]),
         ):
-            ys_p = [float(r[km]) for r in psub]
-            es_p = [float(r[ks] or 0.0) for r in psub]
+            ys_p = [float(r[km]) for r in size_rows]
+            es_p = [float(r[ks] or 0.0) for r in size_rows]
             ax_bot.errorbar(xs_p, ys_p, yerr=es_p, marker="s", capsize=3, color=col, label=lbl)
         ax_bot.axvline(10000, color="gray", linestyle=":", linewidth=1.2)
         ax_bot.axhline(0.0, color="black", linestyle="--", linewidth=0.9)
         ax_bot.set_xscale("log")
-        ax_bot.set_title(f"{ds} — E3 Paired Deltas & MLP Degradation (Opposing Trends)")
-        ax_bot.set_xlabel("n_train (log scale)")
-        ax_bot.set_ylabel("Percentage Points (pp)")
+        ax_bot.xaxis.set_minor_formatter(NullFormatter())
+        ax_bot.set_xticks(xtick_vals)
+        ax_bot.set_xticklabels(xtick_lbls, fontsize=8.5)
+        ax_bot.set_title(f"{ds} — Paired Deltas & MLP Degradation", fontsize=10.5)
+        ax_bot.set_xlabel("Training Sample Size (log scale; 10k* = Core Anchor)")
+        ax_bot.set_ylabel("Percentage Points (pp, Mean ± Sample SD)")
         ax_bot.grid(True, alpha=0.3)
         if col_i == 0:
-            ax_bot.legend(fontsize=7.5)
-    fig4.tight_layout()
+            ax_bot.legend(fontsize=7.8, loc="upper right")
+    fig4.suptitle("Integrated E3: Sample-Size Sensitivity Across 5k, 10k* (Core Anchor), and Full Pools (n=3)", y=0.995)
+    fig4.tight_layout(rect=[0.0, 0.0, 1.0, 0.96], h_pad=2.0, w_pad=2.2)
     f4 = figures_dir / "fig4_integrated_e3_sample_size_sensitivity.png"
-    fig4.savefig(f4, dpi=150)
+    fig4.savefig(f4, dpi=150, bbox_inches="tight")
     plt.close(fig4)
     saved.append(f4.name)
 
-    # Fig 5: E4 Feature-Budget Sensitivity across 3 datasets (with Core 50% Anchor & Separate Full-MLP Ref)
-    fig5, axes5 = plt.subplots(1, len(e4_datasets), figsize=(4.5 * len(e4_datasets), 4.4), sharey=False)
+    # Fig 5: E4 Feature-Budget Sensitivity across 3 datasets (per-panel Full-MLP reference value & historical 50% anchor)
+    fig5, axes5 = plt.subplots(1, len(e4_datasets), figsize=(4.6 * len(e4_datasets), 4.5), sharey=False)
     if len(e4_datasets) == 1:
         axes5 = [axes5]
     for ax, ds in zip(axes5, e4_datasets):
@@ -1244,14 +1282,14 @@ def _plot_integrated_figures(
         ref_accs = [float(r["test_accuracy"]) for r in full_mlp_e4 if r["source_dataset"] == ds]
         ref_ag = aggregate_mean_sd(ref_accs)
         ax.axhline(float(ref_ag["mean"]), color=MODEL_COLORS["mlp"], linestyle="--", linewidth=1.3, label=f"Core Full MLP Ref ({ref_ag['mean']:.3f})")
-        ax.axvline(50.0, color="gray", linestyle=":", linewidth=1.1, label="50% Core Anchor" if ds == e4_datasets[0] else None)
+        ax.axvline(50.0, color="gray", linestyle=":", linewidth=1.1, label="50% Core Anchor")
         ax.set_xticks([25, 50, 75])
         ax.set_xticklabels(["q25\n(25%)", "q50*\n(50%)", "q75\n(75%)"])
         ax.set_xlabel("Feature Budget q (% of d0+dn; q50* = Core Anchor)")
         ax.set_title(f"{ds} (N100)")
+        ax.legend(fontsize=7.2, loc="lower right")
         ax.grid(True, alpha=0.3)
-    axes5[0].set_ylabel("Test Accuracy (Mean ± SD, n=3)")
-    axes5[0].legend(fontsize=7.5, loc="lower right")
+    axes5[0].set_ylabel("Test Accuracy (Mean ± Sample SD, n=3)")
     fig5.suptitle("Integrated E4: Feature-Budget Sensitivity Under N100 (Core 50% Anchors & Separate Full-MLP Refs)", y=1.02)
     fig5.tight_layout()
     f5 = figures_dir / "fig5_integrated_e4_feature_budget_sensitivity.png"
@@ -1259,32 +1297,73 @@ def _plot_integrated_figures(
     plt.close(fig5)
     saved.append(f5.name)
 
-    # Fig 6: Deduplicated Actual Final Compute vs Reused/Alias Compute Accounting
-    fig6, ax6 = plt.subplots(figsize=(8.8, 4.4))
+    # Fig 6: Deduplicated Actual Final Compute (non-clipped title; RF fits vs selector slicing overhead distinguished)
+    fig6, ax6 = plt.subplots(figsize=(9.2, 4.7))
     fin_blocks = [r for r in compute_rows if r["category"] == "final_unique_block"]
     labels = [r["label"] for r in fin_blocks]
     sel_s = [float(r["selector_time_seconds"]) for r in fin_blocks]
     trn_s = [float(r["train_time_seconds"]) for r in fin_blocks]
     x6 = np.arange(len(labels))
-    ax6.bar(x6, sel_s, 0.52, color=MODEL_COLORS["rf_filter"], label="Unique RF / Selector Time (s)")
-    ax6.bar(x6, trn_s, 0.52, bottom=sel_s, color=MODEL_COLORS["mlp"], label="Unique Predictor Train Time (s)")
+    ax6.bar(x6, sel_s, 0.52, color=MODEL_COLORS["rf_filter"], label="Unique RF Fits / Selector Slicing Overhead (s)")
+    ax6.bar(x6, trn_s, 0.52, bottom=sel_s, color=MODEL_COLORS["mlp"], label="Unique Predictor Training Time (s)")
     for i, r in enumerate(fin_blocks):
         tot = float(r["total_compute_seconds"])
-        ax6.text(i, tot + 12.0, f"{tot:.1f}s\n({r['unique_predictor_fits']}p/{r['unique_rf_fits']}rf)", ha="center", va="bottom", fontsize=8)
+        if int(r["unique_rf_fits"]) == 0:
+            ann = f"{tot:.1f}s\n({r['unique_predictor_fits']}p / 0rf)\n[{float(r['selector_time_seconds']):.3f}s slicing]"
+        else:
+            ann = f"{tot:.1f}s\n({r['unique_predictor_fits']}p / {r['unique_rf_fits']}rf)"
+        ax6.text(i, tot + 14.0, ann, ha="center", va="bottom", fontsize=8)
     ax6.set_xticks(x6)
     ax6.set_xticklabels(labels)
-    ax6.set_ylim(0, max([s + t for s, t in zip(sel_s, trn_s)], default=10.0) * 1.22)
+    ax6.set_ylim(0, max([s + t for s, t in zip(sel_s, trn_s)], default=10.0) * 1.25)
     ax6.set_ylabel("Actual Compute Seconds (Deduplicated)")
-    ax6.set_title("Deduplicated Actual Final Compute Across Study Blocks (Total = 348 Predictors, 72 RF Fits; Zero Reuse/Alias Double-Counting)")
-    ax6.legend(fontsize=8)
+    ax6.set_title(
+        "Deduplicated Actual Final Compute by Block\n(Total = 348 Unique Predictors, 72 RF Fits; Excludes Aliases & Reused Anchors)",
+        fontsize=10.5,
+    )
+    ax6.legend(fontsize=8, loc="upper right")
     ax6.grid(axis="y", alpha=0.3)
     fig6.tight_layout()
     f6 = figures_dir / "fig6_integrated_compute_accounting.png"
-    fig6.savefig(f6, dpi=150)
+    fig6.savefig(f6, dpi=150, bbox_inches="tight")
     plt.close(fig6)
     saved.append(f6.name)
 
     return saved
+
+
+def _determine_integrated_audit_status(
+    x5_c1: dict[str, Any],
+    x5_c2: dict[str, Any],
+    missing_issues: Sequence[dict[str, Any]],
+) -> str:
+    """Enforce release-readiness guard: X5-C2 NOT_VERIFIED/FAIL must never map to FULL_INTEGRATED_PASS."""
+    c1_status = str(x5_c1.get("status", "")).upper()
+    c2_status = str(x5_c2.get("status", "")).upper()
+    if c2_status != "PASS":
+        return "INCOMPLETE_AUDIT_X5_C2_NOT_VERIFIED"
+    if c1_status == "PASS" and not missing_issues:
+        return "FULL_INTEGRATED_PASS"
+    return "INTEGRATED_AUDIT_ISSUES_DETECTED"
+
+
+def _resolve_safe_integrated_output_dir(
+    out_dir: str | Path | None,
+    *,
+    repo_root: Path,
+) -> Path:
+    """Resolve integrated output directory strictly under results/extended/integrated* (isolated revisions allowed)."""
+    target = out_dir or INTEGRATED_OUTPUT_ROOT
+    resolved = resolve_safe_extension_path(target, "results/extended", repo_root=repo_root)
+    rel_under_ext = resolved.relative_to((repo_root / "results/extended").resolve())
+    if not rel_under_ext.parts:
+        raise ValueError(f"Integrated output directory must target integrated* subdirectory, got {target!r}")
+    top = rel_under_ext.parts[0]
+    if top != "integrated" and not top.startswith("integrated_"):
+        raise ValueError(
+            f"Integrated output directory must reside under results/extended/integrated or results/extended/integrated_*, got {target!r}"
+        )
+    return resolved
 
 
 def analyze_integrated_study(
@@ -1313,15 +1392,13 @@ def analyze_integrated_study(
     blk_e4 = _load_e4_historical_verified(root, _p(e4_cfg_path), _p(e4_manifest_path))
     blk_e3 = _load_e3_historical_verified(root, _p(e3_cfg_path), _p(e3_manifest_path))
 
-    # Guard output directory strictly under results/extended/integrated
-    safe_out_dir = resolve_safe_extension_path(out_dir or INTEGRATED_OUTPUT_ROOT, INTEGRATED_OUTPUT_ROOT, repo_root=root)
+    # Guard output directory strictly under results/extended/integrated or sibling integrated_*
+    safe_out_dir = _resolve_safe_integrated_output_dir(out_dir, repo_root=root)
+    rel_out = to_repo_relative_posix(safe_out_dir, repo_root=root)
     if figures_dir is not None:
-        safe_figures_dir = resolve_safe_extension_path(figures_dir, INTEGRATED_OUTPUT_ROOT, repo_root=root)
-    elif out_dir is not None:
-        rel_out = to_repo_relative_posix(safe_out_dir, repo_root=root)
-        safe_figures_dir = resolve_safe_extension_path(f"{rel_out}/figures", INTEGRATED_OUTPUT_ROOT, repo_root=root)
+        safe_figures_dir = resolve_safe_extension_path(figures_dir, rel_out, repo_root=root)
     else:
-        safe_figures_dir = resolve_safe_extension_path(f"{INTEGRATED_OUTPUT_ROOT}/figures", INTEGRATED_OUTPUT_ROOT, repo_root=root)
+        safe_figures_dir = resolve_safe_extension_path(f"{rel_out}/figures", rel_out, repo_root=root)
     safe_tables_dir = safe_out_dir / "tables"
     safe_tables_dir.mkdir(parents=True, exist_ok=True)
     safe_figures_dir.mkdir(parents=True, exist_ok=True)
@@ -1931,12 +2008,13 @@ def analyze_integrated_study(
         figures_dir=safe_figures_dir,
     )
 
+    audit_status = _determine_integrated_audit_status(x5_c1, x5_c2, missing_issues)
     summary_payload = {
         "study": "extended",
         "study_block": "integrated",
         "milestone": "X5",
         "official_title": "Improving Neural Network Robustness to Irrelevant Features in Tabular Data through Feature Selection",
-        "audit_status": "FULL_INTEGRATED_PASS",
+        "audit_status": audit_status,
         "provenance_verification_mode": "historical_archived_metadata",
         "actual_raw_snapshot_verified_during_analysis": False,
         "training_invoked": False,
@@ -1982,9 +2060,9 @@ def analyze_integrated_study(
         "non_final_accounting": non_final,
         "n_missing_or_conflicts": len(missing_issues),
         "figures_generated": fig_names,
-        "output_dir": str(safe_out_dir),
-        "tables_dir": str(safe_tables_dir),
-        "figures_dir": str(safe_figures_dir),
+        "output_dir": to_repo_relative_posix(safe_out_dir, repo_root=root),
+        "tables_dir": to_repo_relative_posix(safe_tables_dir, repo_root=root),
+        "figures_dir": to_repo_relative_posix(safe_figures_dir, repo_root=root),
     }
     write_json_atomic(safe_out_dir / "integrated_audit_summary.json", summary_payload)
     return summary_payload
