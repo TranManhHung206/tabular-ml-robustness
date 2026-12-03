@@ -22,9 +22,12 @@ from src.config import (
 from src.data import (
     apply_duplicate_policy,
     build_holdout_bundle,
+    build_training_bundle,
+    compute_dataframe_snapshot_sha256,
     fetch_openml_dataset,
     get_dataset_policy,
     load_training_bundle_for_dataset,
+    validate_split_manifest,
 )
 from src.feature_selection import (
     apply_selected_features,
@@ -712,26 +715,105 @@ def run_pilot(
     return logical_rows
 
 
-def _load_final_dataset_context(dataset_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Load preprocessed TrainingBundle and train-transformed HoldoutBundle for authorized final runs."""
+def _load_final_dataset_context(
+    dataset_name: str,
+    cfg: dict[str, Any],
+    *,
+    freeze_manifest: dict[str, Any] | None = None,
+    verified_split_manifest: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load preprocessed TrainingBundle and train-transformed HoldoutBundle using verified split snapshot (F1)."""
     ds_map = {**cfg.get("datasets", {}), **cfg.get("fallbacks", {})}
     openml_id = int(ds_map[dataset_name]["openml_id"])
     cache_dir = Path(cfg["paths"]["data_cache"])
     manifests_dir = Path(cfg["paths"]["manifests_dir"])
+    if repo_root is not None:
+        if not cache_dir.is_absolute():
+            cache_dir = Path(repo_root) / cache_dir
+        if not manifests_dir.is_absolute():
+            manifests_dir = Path(repo_root) / manifests_dir
     split_path = manifests_dir / f"split_{dataset_name}.json"
 
     dup_policy = get_dataset_policy(dataset_name, cfg, "duplicate_policy")
+    if dup_policy == "pending_preflight":
+        raise ValueError(
+            f"Dataset {dataset_name!r} has duplicate_policy='pending_preflight'; resolve D6 before modeling."
+        )
     sentinel_val = float(ds_map[dataset_name].get("sentinel_value", -999.0))
     X_df, y_series, openml_meta = fetch_openml_dataset(openml_id=openml_id, cache_dir=cache_dir)
+    raw_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_df, y_series)
     X_proc, y_proc, dedup_info = apply_duplicate_policy(
         X_df, y_series, dup_policy, sentinel_value=sentinel_val
     )
-    with split_path.open("r", encoding="utf-8") as f:
-        split_manifest = json.load(f)
+    processed_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_proc, y_proc)
 
-    bundle, provenance = load_training_bundle_for_dataset(dataset_name, cfg)
+    expected_snapshot = (
+        str(freeze_manifest.get("dataset_snapshots", {}).get(dataset_name))
+        if freeze_manifest is not None
+        else processed_snapshot_sha256
+    )
+    expected_split_id = (
+        str(freeze_manifest.get("split_ids", {}).get(dataset_name))
+        if freeze_manifest is not None
+        else None
+    )
+    if processed_snapshot_sha256 != expected_snapshot:
+        raise ValueError(
+            f"Processed snapshot mismatch for {dataset_name!r}: live={processed_snapshot_sha256!r} != frozen={expected_snapshot!r}."
+        )
+
+    if verified_split_manifest is not None:
+        split_manifest = verified_split_manifest
+    else:
+        with split_path.open("r", encoding="utf-8") as f:
+            split_manifest = json.load(f)
+
+    verified = validate_split_manifest(
+        split_manifest,
+        expected_dataset=dataset_name,
+        expected_processed_snapshot_sha256=expected_snapshot,
+        expected_split_id=expected_split_id,
+        expected_n_rows=int(len(y_proc)),
+        expected_original_row_ids=dedup_info["kept_original_row_ids"],
+        require_snapshot_metadata=True,
+        split_path_label=str(split_path),
+    )
+
+    bundle = build_training_bundle(
+        dataset_name,
+        openml_id,
+        X_proc,
+        y_proc,
+        split_manifest,
+        cfg,
+        expected_original_row_ids=dedup_info["kept_original_row_ids"],
+        expected_split_id=verified["split_id"],
+        expected_processed_snapshot_sha256=expected_snapshot,
+    )
+    provenance = {
+        "dataset": dataset_name,
+        "openml": openml_meta,
+        "raw_snapshot_sha256": raw_snapshot_sha256,
+        "processed_snapshot_sha256": processed_snapshot_sha256,
+        "duplicate_policy": dup_policy,
+        "n_rows_raw": dedup_info["n_rows_raw"],
+        "n_rows_processed": dedup_info["n_rows_processed"],
+        "n_rows_dropped": dedup_info["n_rows_dropped"],
+        "split_id": bundle.split_id,
+    }
     tx_bundle, fitted_prep = preprocess_training_bundle(bundle, cfg)
-    holdout = build_holdout_bundle(dataset_name, openml_id, X_proc, y_proc, split_manifest, cfg)
+    holdout = build_holdout_bundle(
+        dataset_name,
+        openml_id,
+        X_proc,
+        y_proc,
+        split_manifest,
+        cfg,
+        expected_original_row_ids=dedup_info["kept_original_row_ids"],
+        expected_split_id=verified["split_id"],
+        expected_processed_snapshot_sha256=expected_snapshot,
+    )
     X_test_tx = transform_features(fitted_prep, holdout.X_test)
     return {
         "tx_bundle": tx_bundle,
@@ -764,6 +846,7 @@ def run_final(
     req_datasets = list(raw_manifest.get("approved_datasets", [])) if run_all else [str(dataset)]
     req_seeds = [int(s) for s in raw_manifest.get("approved_seeds", [])] if run_all else [int(seed)]
 
+    verified_splits: dict[str, dict[str, Any]] = {}
     manifest = validate_freeze_manifest(
         manifest_path=freeze_manifest_path,
         cfg=cfg,
@@ -771,11 +854,19 @@ def run_final(
         requested_seeds=req_seeds,
         env_meta=env_meta,
         repo_root=repo_root,
+        out_verified_splits=verified_splits,
     )
 
     manifests_dir = Path(cfg["paths"]["manifests_dir"])
     raw_dir = Path(cfg["paths"]["raw_dir"])
     sel_dir = Path(cfg["paths"]["selected_features_dir"]) / "final"
+    if repo_root is not None:
+        if not manifests_dir.is_absolute():
+            manifests_dir = Path(repo_root) / manifests_dir
+        if not raw_dir.is_absolute():
+            raw_dir = Path(repo_root) / raw_dir
+        if not sel_dir.is_absolute():
+            sel_dir = Path(repo_root) / sel_dir
     write_environment_manifest(manifests_dir / f"{env_meta['environment_id']}.json", env_meta)
 
     config_id = manifest["config_id"]
@@ -801,7 +892,13 @@ def run_final(
         model_id = cell["model"]
 
         if ds not in ds_contexts:
-            ds_contexts[ds] = _load_final_dataset_context(ds, cfg)
+            ds_contexts[ds] = _load_final_dataset_context(
+                ds,
+                cfg,
+                freeze_manifest=manifest,
+                verified_split_manifest=verified_splits.get(ds),
+                repo_root=repo_root,
+            )
         ctx = ds_contexts[ds]
         tx_bundle = ctx["tx_bundle"]
 

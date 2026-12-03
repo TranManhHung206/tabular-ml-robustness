@@ -2804,12 +2804,27 @@ def run_block_e3_final(
                 if proc_sha != ds_snap_exp or raw_sha != raw_snap_exp:
                     raise ValueError(f"Runtime snapshot mismatch for {ds!r}")
                 sub_m = json.loads((manifests_dir / f"subsets_{ds}.json").read_text(encoding="utf-8"))
+                core_sp_path = _resolve_core_paths(cfg, root)["core_manifests_dir"] / f"split_{ds}.json"
+                core_sp_obj = json.loads(core_sp_path.read_text(encoding="utf-8"))
+                verify_split_manifest_integrity(
+                    core_sp_obj,
+                    split_path=core_sp_path,
+                    expected_dataset=ds,
+                    expected_processed_snapshot_sha256=proc_sha,
+                    expected_split_id=split_id_exp,
+                )
+                if (
+                    core_sp_obj["test_indices"] != sub_m["fixed_holdouts"]["test_indices"]
+                    or core_sp_obj["test_original_row_ids"] != sub_m["fixed_holdouts"]["test_original_row_ids"]
+                ):
+                    raise ValueError(f"E3 subset holdout mismatch against verified Core split manifest for {ds!r}.")
                 ds_frames[ds] = {
                     "X_proc": X_proc,
                     "y_bin": y_bin,
                     "proc_sha": proc_sha,
                     "target_mapping": target_mapping,
                     "sub_m": sub_m,
+                    "core_split": core_sp_obj,
                 }
 
             df_ctx = ds_frames[ds]
@@ -2830,12 +2845,10 @@ def run_block_e3_final(
                     int(cfg["datasets"][ds]["openml_id"]),
                     df_ctx["X_proc"],
                     pd.Series(df_ctx["y_bin"]),
-                    {
-                        "split_id": split_id_exp,
-                        "test_indices": sub_m["fixed_holdouts"]["test_indices"],
-                        "test_original_row_ids": sub_m["fixed_holdouts"]["test_original_row_ids"],
-                    },
+                    df_ctx["core_split"],
                     cfg,
+                    expected_split_id=split_id_exp,
+                    expected_processed_snapshot_sha256=df_ctx["proc_sha"],
                 )
                 tx_b, fitted_prep = preprocess_training_bundle(bundle, cfg)
                 X_test_tx = transform_features(fitted_prep, holdout.X_test)

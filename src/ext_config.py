@@ -813,109 +813,28 @@ def _is_strictly_increasing_int_list(vals: Any) -> bool:
 def verify_split_manifest_integrity(
     split_manifest: dict[str, Any],
     split_path: Path | None = None,
+    *,
+    expected_dataset: str | None = None,
+    expected_processed_snapshot_sha256: str | None = None,
+    expected_split_id: str | None = None,
+    expected_n_rows: int | None = None,
+    expected_original_row_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Verify canonical split_id, ordered disjoint indices/row IDs, counts, and SHA-256 digests (F1)."""
-    if not isinstance(split_manifest, dict):
-        raise ValueError("Split manifest must be a JSON object.")
+    """Verify canonical split_id, ordered disjoint indices/row IDs, counts, and SHA-256 digests via Core validator (F1)."""
+    from src.data import validate_split_manifest
 
-    required_core_keys = (
-        "split_seed",
-        "subsample_seed",
-        "train_cap",
-        "train_frac",
-        "val_frac",
-        "test_frac",
-        "train_full_indices",
-        "train_used_indices",
-        "val_indices",
-        "test_indices",
-        "train_full_original_row_ids",
-        "train_used_original_row_ids",
-        "val_original_row_ids",
-        "test_original_row_ids",
+    verified = validate_split_manifest(
+        split_manifest,
+        expected_dataset=expected_dataset,
+        expected_processed_snapshot_sha256=expected_processed_snapshot_sha256,
+        expected_split_id=expected_split_id,
+        expected_n_rows=expected_n_rows,
+        expected_original_row_ids=expected_original_row_ids,
+        split_path_label=str(split_path) if split_path is not None else "split_manifest",
     )
-    missing = [k for k in required_core_keys if k not in split_manifest]
-    if missing:
-        raise ValueError(f"Split manifest missing canonical keys: {missing}")
-
-    split_core = {
-        "split_seed": int(split_manifest["split_seed"]),
-        "subsample_seed": int(split_manifest["subsample_seed"]),
-        "train_cap": int(split_manifest["train_cap"]),
-        "train_frac": float(split_manifest["train_frac"]),
-        "val_frac": float(split_manifest["val_frac"]),
-        "test_frac": float(split_manifest["test_frac"]),
-        "train_full_indices": split_manifest["train_full_indices"],
-        "train_used_indices": split_manifest["train_used_indices"],
-        "val_indices": split_manifest["val_indices"],
-        "test_indices": split_manifest["test_indices"],
-        "train_full_original_row_ids": split_manifest["train_full_original_row_ids"],
-        "train_used_original_row_ids": split_manifest["train_used_original_row_ids"],
-        "val_original_row_ids": split_manifest["val_original_row_ids"],
-        "test_original_row_ids": split_manifest["test_original_row_ids"],
-    }
-
-    for key in required_core_keys[6:]:
-        if not _is_strictly_increasing_int_list(split_core[key]):
-            raise ValueError(f"Split manifest {key!r} must be strictly increasing non-negative integers.")
-
-    for idx_key, orig_key in (
-        ("train_full_indices", "train_full_original_row_ids"),
-        ("train_used_indices", "train_used_original_row_ids"),
-        ("val_indices", "val_original_row_ids"),
-        ("test_indices", "test_original_row_ids"),
-    ):
-        if len(split_core[idx_key]) != len(split_core[orig_key]):
-            raise ValueError(f"Split manifest length mismatch between {idx_key!r} and {orig_key!r}.")
-
-    tf_idx, tu_idx = split_core["train_full_indices"], split_core["train_used_indices"]
-    va_idx, te_idx = split_core["val_indices"], split_core["test_indices"]
-    tf_orig, tu_orig = split_core["train_full_original_row_ids"], split_core["train_used_original_row_ids"]
-    va_orig, te_orig = split_core["val_original_row_ids"], split_core["test_original_row_ids"]
-
-    set_tf_idx, set_tu_idx, set_va_idx, set_te_idx = set(tf_idx), set(tu_idx), set(va_idx), set(te_idx)
-    if not (set_tf_idx.isdisjoint(set_va_idx) and set_tf_idx.isdisjoint(set_te_idx) and set_va_idx.isdisjoint(set_te_idx)):
-        raise ValueError("Split manifest positions across train_full/val/test overlap.")
-    if not set_tu_idx.issubset(set_tf_idx):
-        raise ValueError("Split manifest train_used_indices is not a subset of train_full_indices.")
-
-    n_total = len(tf_idx) + len(va_idx) + len(te_idx)
-    if (set_tf_idx | set_va_idx | set_te_idx) != set(range(n_total)):
-        raise ValueError("Split manifest indices do not form an exact partition of [0, n_total).")
-
-    set_tf_orig, set_tu_orig, set_va_orig, set_te_orig = set(tf_orig), set(tu_orig), set(va_orig), set(te_orig)
-    if not (set_tf_orig.isdisjoint(set_va_orig) and set_tf_orig.isdisjoint(set_te_orig) and set_va_orig.isdisjoint(set_te_orig)):
-        raise ValueError("Split manifest original row IDs across train_full/val/test overlap.")
-    if not set_tu_orig.issubset(set_tf_orig):
-        raise ValueError("Split manifest train_used_original_row_ids is not a subset of train_full_original_row_ids.")
-    pos_to_orig = {p: o for p, o in zip(tf_idx, tf_orig)}
-    if [pos_to_orig[p] for p in tu_idx] != tu_orig:
-        raise ValueError("Split manifest train_used original row IDs do not align with train_full mapping.")
-
-    expected_split_id = f"split_{compute_canonical_hash(split_core, length=12)}"
-    if str(split_manifest.get("split_id")) != expected_split_id:
-        raise ValueError(
-            f"Split manifest canonical split_id mismatch: declared={split_manifest.get('split_id')!r}, computed={expected_split_id!r}."
-        )
-
-    counts = split_manifest.get("counts")
-    if not isinstance(counts, dict):
-        raise ValueError("Split manifest missing 'counts' mapping.")
-    expected_counts = {
-        "n_total": n_total,
-        "n_train_full": len(tf_idx),
-        "n_train_used": len(tu_idx),
-        "n_train_discarded": len(tf_idx) - len(tu_idx),
-        "n_val": len(va_idx),
-        "n_test": len(te_idx),
-    }
-    for ck, cv in expected_counts.items():
-        if int(counts.get(ck, -1)) != cv:
-            raise ValueError(f"Split manifest counts[{ck!r}]={counts.get(ck)!r} != expected {cv}.")
-    if "n_rows_processed" in split_manifest and int(split_manifest["n_rows_processed"]) != n_total:
-        raise ValueError(
-            f"Split manifest n_rows_processed={split_manifest['n_rows_processed']!r} != n_total={n_total}."
-        )
+    split_core = verified["split_core"]
+    expected_counts = verified["counts"]
+    expected_split_id_resolved = verified["split_id"]
 
     content_payload = {
         "split_core": split_core,
@@ -930,7 +849,7 @@ def verify_split_manifest_integrity(
     split_content_sha256 = hashlib.sha256(canonical_content.encode("utf-8")).hexdigest()
     split_manifest_sha256 = _sha256_file(split_path) if split_path is not None else None
     return {
-        "split_id": expected_split_id,
+        "split_id": expected_split_id_resolved,
         "split_manifest_sha256": split_manifest_sha256,
         "split_content_sha256": split_content_sha256,
         "counts": expected_counts,
