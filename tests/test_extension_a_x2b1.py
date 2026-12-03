@@ -308,12 +308,32 @@ def test_block_a_final_fail_closed_guards_and_historical_cannot_authorize(
             dataset_context_loader_fn=forbid_data_or_holdout, repo_root=tmp_path,
         )
 
+    unfrozen_cfg = copy.deepcopy(cfg)
+    unfrozen_cfg["frozen"] = False
+    unfrozen_cfg_path = tmp_path / "unfrozen_extension_a.yaml"
+    unfrozen_cfg_path.write_text(__import__("yaml").safe_dump(unfrozen_cfg, sort_keys=False), encoding="utf-8")
+    blocked_out = tmp_path / "should_not_exist_freeze_a.json"
     for cli_args in (
-        [sys.executable, "run_extension.py", "--block", "a", "--generate-freeze-manifest", "--approved-by", "Lead", "--decisions-ref", "DEC#FREEZE-A"],
+        [
+            sys.executable,
+            "run_extension.py",
+            "--block",
+            "a",
+            "--config",
+            str(unfrozen_cfg_path),
+            "--generate-freeze-manifest",
+            "--approved-by",
+            "Lead",
+            "--decisions-ref",
+            "DEC#FREEZE-A",
+            "--out",
+            str(blocked_out),
+        ],
         [sys.executable, "run_extension.py", "--block", "a", "--final", "--all"],
     ):
         proc = subprocess.run(cli_args, capture_output=True, text=True, check=False)
         assert proc.returncode == 2
+    assert not blocked_out.exists()
 
 
 def test_f1_split_and_dataset_integrity_fail_closed(monkeypatch, tmp_path: Path) -> None:
