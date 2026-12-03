@@ -18,7 +18,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Integrated Offline Analysis (`X5 Rev1`):** Added `analyze_extension.py --block integrated` and `src/ext_analysis.py` producing 3 strictly isolated analytical views (`E1/E2` 300 rows, `E3` 144 rows, `E4` 54+9 rows), `source_reference_map.csv` (`507` refs -> `348` deduplicated final predictors, `72` RF fits, `2,459.02s`), 21 CSV tables, 6 figures, non-circular `INTERNAL_CONTENT_MANIFEST.json` / `ARCHIVE_DEPENDENCIES.json`, and `X5-C1` / `X5-C2` fail-closed audit guards.
 - **Artifact Provenance & Inventory Safeguards:** Added SHA-256 inventory tracking across Core (`v1.0`/`v1.1`), Block A, Block E4, Block E3 (incl. Batch 1 prefix verification), Original X5, and X5 Rev1.
 - **X6 Regression Suite (`tests/test_core_x6_regressions.py`):** Added 14 F1 split-corruption/leakage tests and multi-scenario F2 completeness/plotting/exit-code regression tests.
-- **X6 Release Documentation:** Added [docs/X6_FINAL_ACCEPTANCE_REPORT.md](docs/X6_FINAL_ACCEPTANCE_REPORT.md), updated [docs/EXTENSION_DECISIONS.md](docs/EXTENSION_DECISIONS.md) and [README.md](README.md).
+- **X6 Release Documentation:** Added [docs/X6_FINAL_ACCEPTANCE_REPORT.md](docs/X6_FINAL_ACCEPTANCE_REPORT.md), [docs/release/SHA256SUMS.txt](docs/release/SHA256SUMS.txt), and [docs/release/RESTORATION_GUIDE.md](docs/release/RESTORATION_GUIDE.md); updated [docs/EXTENSION_DECISIONS.md](docs/EXTENSION_DECISIONS.md) and [README.md](README.md).
+
+### Changed (CLI Behavior)
+- **Strict Final Completeness Gate in `analyze_results.py`:** Final matrix analysis (`--freeze-manifest`) now returns exit code `1` whenever the approved matrix is incomplete or has unresolved blocking conflicts (`audit_status = "INCOMPLETE_OR_CONFLICTED_MATRIX"`), while still writing full diagnostic CSVs and figures. Pass `--allow-incomplete` for intentional diagnostic partial workflows; `--pilot-summary` continues returning exit code `0`.
+- **Clean-Tree CLI Test Isolation (`tests/test_extension_a_x2b1.py`):** Isolated `--generate-freeze-manifest` guard test with an unfrozen temporary YAML and `--out` under `tmp_path` so running `pytest` on a clean tree never touches `results/extended/a/manifests/freeze_manifest_a.json`.
 
 ### Fixed
 - **Core Split Manifest Integrity Hardening (`F1`, HIGH):**

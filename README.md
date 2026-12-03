@@ -8,11 +8,11 @@ Controlled empirical study examining **Finding 2** (sensitivity of neural networ
 
 ## 1. Study Scope Summary (Core + Extended Study)
 
-Across `main` (`v1.0.0-core`) and `research/extended-study`, the complete empirical study comprises **348 unique final predictor fits**, **72 unique final RF selector fits**, and **50 clean validation-only tuning fits** (**2,459.02s** deduplicated final CPU compute):
+The repository integrates the immutable Core Study (`v1.0.0-core` checkpoint at commit `13870772a8331aa8de53a7eae66f5e69f9083d40`, preserved by tag) together with all Extended Study empirical blocks (**Block A**, **Block E4**, **Block E3**), the **X5 Rev1** offline integrated synthesis, and **X6** Core regression hardening into one unified codebase (**348 unique final predictor fits**, **72 unique final RF selector fits**, and **50 clean validation-only tuning fits**; **2,459.02s** deduplicated final CPU compute):
 
 | Block | Config File & ID | Frozen Git Commit | Scope | Unique Final Predictors | Unique RF Fits | Status |
 |---|---|---|---|---:|---:|---|
-| **Core** | `configs/experiment.yaml` (`cfg_9a46b8673984`) | `13870772a8331aa8de53a7eae66f5e69f9083d40` (`v1.0.0-core`) | `pol`, `MiniBooNE`, `jannis` (`E1/E2`, `10k_cap`, 3 seeds) | 144 | 36 | Immutable & Archived |
+| **Core (`v1.0.0-core`)** | `configs/experiment.yaml` (`cfg_9a46b8673984`) | `13870772a8331aa8de53a7eae66f5e69f9083d40` (`v1.0.0-core`) | `pol`, `MiniBooNE`, `jannis` (`E1/E2`, `10k_cap`, 3 seeds) | 144 | 36 | Immutable & Archived |
 | **Block A** | `configs/extension_a.yaml` (`extcfg_a_98b1bcf43bca`) | `b8acb26ec67c8ea48769afd5d1cf64ac0704e4c0` | `eye_movements`, `house_16H` (`E1/E2`, full E2 cap, 3 seeds) | 96 | 24 | Complete & Archived |
 | **Block E4** | `configs/extension_e4.yaml` (`extcfg_e4_997e70624a3a`) | `ef9aa47b4fe6968103d2c07ec0176aafc430b87b` | `pol`, `MiniBooNE`, `jannis` (`N100`, budgets `q25/q50*/q75`, post-hoc) | 36 | 0 | Complete & Archived |
 | **Block E3** | `configs/extension_e3.yaml` (`extcfg_e3_6188a6387f22`) | `ba30588c91cd9ad330aef5c031601a2112aca093` | `MiniBooNE`, `jannis` (`5k/10k*/full` × `N0/N100`, post-hoc) | 72 | 12 | Complete & Archived |
@@ -34,7 +34,7 @@ ML_experiment/
 │   ├── extension_e3.yaml            # Frozen Block E3 config (sample-size sensitivity)
 │   └── extension_e4.yaml            # Frozen Block E4 config (feature-budget sensitivity)
 ├── data/README.md                   # OpenML dataset IDs & cache policy (data/cache/ is gitignored)
-├── docs/                            # Core/Extension protocols, specs, decisions & X6_FINAL_ACCEPTANCE_REPORT.md
+├── docs/                            # Core/Extension protocols, specs, decisions, X6_FINAL_ACCEPTANCE_REPORT.md & release/ (SHA256SUMS.txt, RESTORATION_GUIDE.md)
 ├── notebooks/kaggle_runner.ipynb    # Thin fallback runner (NOT RUN; Local CPU is primary per D14)
 ├── results/                         # Gitignored artifacts & handoff archives (NOT included in git clone)
 ├── src/
@@ -98,7 +98,7 @@ python -m pip check
 > [!IMPORTANT]
 > **Gitignored Artifacts Warning:** `results/` and `data/cache/` are intentionally gitignored. A fresh `git clone` contains **source code, configs, tests, and documentation only** — it does **not** automatically populate historical raw runs, split manifests, or cached OpenML datasets.
 >
-> To **verify or reproduce offline analyses** from archived bundles, obtain all **4 dependency block archives** (`Core`, `Block A`, `Block E4`, `Block E3`) plus the `X5 Rev1` integrated bundle, verify their SHA-256 checksums, and extract them under the repository root (keeping paths clean and read-only).
+> To **verify or reproduce offline analyses** from archived bundles on a fresh clone, obtain all **5 proposed release archives** (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`), clone with LF line endings preserved (`git clone -c core.autocrlf=false ...`), verify checksums against [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), and extract only the `results/` subtree following [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md) (which also documents the non-final `results/pilot/` Core v1.0→v1.1 archive scope note).
 
 ### A. Offline Verification Commands (No Training / No OpenML Downloads)
 

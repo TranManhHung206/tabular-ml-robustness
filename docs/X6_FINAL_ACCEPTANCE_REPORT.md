@@ -102,7 +102,8 @@
 | **X6.5-CORE-ANA** | Isolated offline Core analysis & numerical equivalence | `PASS` | `.\.venv\Scripts\python.exe analyze_results.py --freeze-manifest results/manifests/freeze_manifest.json --raw-dir results/raw --out-dir results/x6_verify_core` | `0` | `FULL_MATRIX_PASS`, `is_complete=true`, `144/144`, `180/180`, `0` issues; `6/6` CSVs khớp `results/summary/` (`max_abs_diff=0.0`) |
 | **X6.5-INT-ANA** | Isolated offline Integrated analysis, `X5-C1/C2` & CSV equivalence | `PASS` | `.\.venv\Scripts\python.exe analyze_extension.py --block integrated --out-dir results/extended/integrated_x6_verify` | `0` | `FULL_INTEGRATED_PASS`, `X5-C1=PASS`, `X5-C2=PASS`, `training_invoked=false`, `new_test_predictions_invoked=false`; `21/21` CSVs khớp `results/extended/integrated_rev1/tables/` (`max_abs_diff=0.0`) |
 | **X6.5-ZIP** | Inspect 6 approved ZIPs (dependencies, hashes, secret/path scan) | `PASS` | Python script `verify_x6_5.py` kiểm tra entries, `sha256` & regex secrets/paths | `0` | `6/6` ZIPs khớp SHA-256; `X5_Rev1.zip` sạch (`0` secret/local-path hits); xác nhận phụ thuộc 4 block ZIPs cho raw artifacts |
-| **X6.5-INV** | Post-remediation `7/7` SHA-256 inventories | `PASS` | Python script `verify_x6_5.py` gọi 7 inventory verifiers | `0` | `7/7 PASS`, `modified=[]`, `missing=[]`, `external_backup_ok=true`; Core configs & `DECISIONS.md` `0` diff |
+| **X6.5-INV** | Post-remediation `7/7` SHA-256 inventories | `PASS` | Python script `verify_x6_5.py` gọi 7 inventory verifiers | `0` | `7/7 PASS`, `modified=[]`, `missing=[]`, `external_backup_ok=true`; Core cfg/DECISIONS khớp `13870772` & ext cfgs khớp frozen commits (`b8acb26e`/`ef9aa47b`/`ba30588c`) |
+| **X6.8-RESTORE** | Release Restoration Smoke Test (isolated clean clone `60263b09`) | `PASS (with 2 documented caveats)` | `git clone -c core.autocrlf=false --branch research/extended-study ...` + `results/`-only extract + `analyze_results.py` + `analyze_extension.py --block integrated` | `0` | `5/5` ZIP SHA-256 match; Core `FULL_MATRIX_PASS` (`6/6` CSVs `0.0` diff); Integrated `FULL_INTEGRATED_PASS` (`X5-C1=PASS`, `X5-C2=PASS`, `20/21` CSVs `0.0` diff). Ghi nhận minh bạch: (1) Windows clone mặc định (`core.autocrlf=true`) đổi CRLF trên `configs/extension_e3.yaml` làm `X5-C2` fail nếu không dùng `-c core.autocrlf=false`; (2) `results/pilot/` (`14` files Core v1.1) vắng mặt trong Core v1.0 ZIP nên `runtime_compute_accounting.csv` dòng non-final `core_pilot` cho `0` fits (`0.0s`) thay vì `6` (`41.89842s`) |
 
 ---
 
@@ -119,12 +120,21 @@
    - Block A (`eye_movements` `split_83a80dd0a942` 7,608 rows; `house_16H` `split_860c1aef1c54` 13,487 rows): `96/96` unique, `24` RF fits, `120` logical rows, `FULL_MATRIX_PASS`, `0` issues.
    - Block E4 (`extcfg_e4_997e70624a3a`): `36/36` new predictors, `0` new RF fits, `18` Core 50% anchors, `54` budget + `9` Core full-MLP refs, `FULL_MATRIX_PASS`, `0` issues.
    - Block E3 (`extcfg_e3_6188a6387f22`, `subsets_{MiniBooNE,jannis}.json` nested `5k ⊂ 10k ⊂ 50,977` và `5k ⊂ 10k ⊂ 40,306`): `72/72` new predictors, `12` new RF fits, `24` new aliases, `36` Core unique + `12` Core aliases = `144` logical rows, `FULL_MATRIX_PASS`, `0` issues.
-4. **Frozen Configs & Raw/Summaries Compatibility:**
-   - `configs/experiment.yaml` (`cfg_9a46b8673984`), `configs/extension_a.yaml` (`extcfg_a_98b1bcf43bca`), `configs/extension_e4.yaml` (`extcfg_e4_997e70624a3a`), `configs/extension_e3.yaml` (`extcfg_e3_6188a6387f22`) đều byte-identical so với frozen checkpoints.
-   - Chạy lại offline `analyze_results.py` và `analyze_extension.py --block integrated` vào thư mục cô lập đều cho `max_abs_diff = 0.0` trên toàn bộ `6 + 21 = 27` CSVs.
-5. **X5 Integrated Audit:**
+4. **Frozen Configs & Per-Block Checkpoint Integrity:**
+   - Đối chiếu `git diff` từng file cấu hình với đúng frozen commit của block tương ứng cho **`0` bytes sai lệch (`len=0`)**:
+     - Core: `configs/experiment.yaml` (`cfg_9a46b8673984`) và `DECISIONS.md` đối chiếu trực tiếp với Core checkpoint `13870772a8331aa8de53a7eae66f5e69f9083d40` (`v1.0.0-core`).
+     - Block A: `configs/extension_a.yaml` (`extcfg_a_98b1bcf43bca`) đối chiếu với frozen commit `b8acb26ec67c8ea48769afd5d1cf64ac0704e4c0`.
+     - Block E4: `configs/extension_e4.yaml` (`extcfg_e4_997e70624a3a`) đối chiếu với frozen commit `ef9aa47b4fe6968103d2c07ec0176aafc430b87b`.
+     - Block E3: `configs/extension_e3.yaml` (`extcfg_e3_6188a6387f22`) đối chiếu với frozen commit `ba30588c91cd9ad330aef5c031601a2112aca093`.
+   - Chạy lại offline `analyze_results.py` và `analyze_extension.py --block integrated` vào thư mục cô lập tại repo gốc đều cho `max_abs_diff = 0.0` trên toàn bộ `6 + 21 = 27` CSVs.
+5. **Release Restoration Smoke Test (Isolated Clean Clone tại `60263b09`):**
+   - Thực hiện kiểm thử khôi phục trên clean clone hoàn toàn tách biệt (không `results/`, không `data/cache/` trước giải nén) từ đúng **5 proposed release archives** sau khi xác minh SHA-256 trước giải nén (`5/5` khớp tuyệt đối).
+   - Chỉ giải nén nhánh `results/` (`447 + 335 + 139 + 208 + 101` file writes; các snapshot `configs/*.yaml` & `DECISIONS.md` trong ZIP cũng được kiểm khớp byte-for-byte với clean clone) để giữ nguyên `README.md`/`docs/` mới nhất (`git status --short` rỗng sau giải nén).
+   - **Phát hiện 1 (Windows LF/CRLF):** Clone mặc định trên Windows (`core.autocrlf=true`) chuyển `configs/extension_e3.yaml` từ LF (`4,008` bytes) sang CRLF (`4,182` bytes), khiến check `X5-C2` fail-closed (`NOT_VERIFIED`, `INCOMPLETE_AUDIT_X5_C2_NOT_VERIFIED`, exit `1`). Clone với `git clone -c core.autocrlf=false` giữ nguyên LF cho kết quả **`FULL_INTEGRATED_PASS`** (exit `0`), **`X5-C1 = PASS`** (`264/264`, `253` early-stopped patience=15, `11` max_epoch=100), **`X5-C2 = PASS`** (`68/68` immutable + exact `1,517`-byte prefix). Core analyzer cho **`FULL_MATRIX_PASS`** (`144/144`, `180/180`, exit `0`).
+   - **Phát hiện 2 (`results/pilot/` vắng mặt trong 5 ZIP):** Toàn bộ `6/6` Core CSVs và `20/21` Integrated CSVs (toàn bộ `348` unique final predictors, `72` RF fits, `50` tuning fits, `2,459.015843s` final compute, `507` `source_reference_map` rows) khớp `max_abs_diff = 0.0`. Riêng dòng non-final `core_pilot` trong `runtime_compute_accounting.csv` cho `0` fits (`0.0s`) thay vì `6` fits (`41.89842s`) vì `CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip` được đóng gói theo Core `v1.0` (`454` files) trước khi Core `v1.1` (`468` files) thêm `14` file non-final `results/pilot/`. Chi tiết đã được ghi nhận trong [`docs/release/RESTORATION_GUIDE.md`](release/RESTORATION_GUIDE.md) và [`docs/release/SHA256SUMS.txt`](release/SHA256SUMS.txt).
+6. **X5 Integrated Audit:**
    - `audit_status = "FULL_INTEGRATED_PASS"`, `X5-C1 = PASS` (`264/264` MLP-family runs verified `Adam`, `patience=15`, `QuantileTransformer`), `X5-C2 = PASS` (`68/68` Batch 1 immutable files + `1,517`-byte prefix `bcf77c9022662b1c315c2f9cf2cf991aca4703618de4d28d38b22783528df29c` của `execution_batch_log.jsonl`), `source_reference_map.csv` = `507` rows ánh xạ về `348` unique final predictors (`2,459.015843s`).
-6. **Seven Artifact Inventories & Six Archive SHA-256 + External Backups (`7/7 PASS`, `6/6 Match`):**
+7. **Seven Artifact Inventories & Six Archive SHA-256 + External Backups (`7/7 PASS`, `6/6 Match`):**
    - `core_inventory_baseline.json`: `454` files (`PASS`, `external_backup_ok=true`)
    - `core_inventory_v1_1_with_pilot.json`: `468` files (`PASS`, `external_backup_ok=true`)
    - `block_a_artifact_inventory.json`: `338` files (`PASS`, `external_backup_ok=true`)
@@ -139,10 +149,10 @@
 
 | Hạng mục | Có thay đổi không? | Bằng chứng xác minh cụ thể |
 |---|---|---|
-| **Dataset policies** | **Không** | `configs/experiment.yaml` & `configs/extension_*.yaml` có diff rỗng; chính sách D6 (`pol`: `deduplicate_exact_before_split`, `MiniBooNE`: `drop_all_sentinel_rows_before_split`, `jannis`: `none`, `eye_movements`: `none`, `house_16H`: `deduplicate_exact_before_split`) không thay đổi. |
+| **Dataset policies** | **Không** | `configs/experiment.yaml` (`0` diff vs Core `13870772`) và `configs/extension_{a,e4,e3}.yaml` (`0` diff vs `b8acb26e`/`ef9aa47b`/`ba30588c`); chính sách D6 (`pol`: `deduplicate_exact_before_split`, `MiniBooNE`: `drop_all_sentinel_rows_before_split`, `jannis`: `none`, `eye_movements`: `none`, `house_16H`: `deduplicate_exact_before_split`) không thay đổi. |
 | **Split semantics** | **Không** | `create_fixed_splits()`, `split_seed=42`, `subsample_seed=43`, `train_cap=10000`, `70/15/15` và công thức `split_id` giữ nguyên; chỉ siết kiểm tra hợp lệ khi đọc lại qua `validate_split_manifest()`. |
 | **Model architecture** | **Không** | `src/models.py` có `0` thay đổi so với commit `1387077` và `0bbac1d`; `TabularMLP`, `XGBoost`, `Adam`, `patience=15` bất biến. |
-| **Hyperparameters** | **Không** | Toàn bộ `models.selected` trong 4 frozen YAML configs bất biến (`config_sha256` không đổi). |
+| **Hyperparameters** | **Không** | `models.selected` trong `configs/experiment.yaml` khớp Core commit `13870772` và trong `configs/extension_{a,e4,e3}.yaml` khớp từng frozen commit `b8acb26e`/`ef9aa47b`/`ba30588c` (`config_sha256` bất biến). |
 | **Noise semantics** | **Không** | `src/noise.py` có `0` thay đổi; per-split `N100` noise pools, `N0/N25/N50/N100` nesting và SHA-256 seed derivation bất biến. |
 | **Experimental matrix** | **Không** | `4/4` dry-runs xác nhận giữ nguyên đúng `144/36/180` (Core), `96/24/120` (Block A), `72/12/144` (E3), `36/0/54+9` (E4). |
 | **Historical metrics** | **Không** | Không chạy thêm bất kỳ fit/eval nào trên real datasets; kiểm chứng offline vào `results/x6_verify_core` và `results/extended/integrated_x6_verify` cho `max_abs_diff = 0.0` ở cả `6` Core CSVs và `21` Integrated CSVs. |
@@ -161,7 +171,8 @@
   3. `84d626822925c364e041db224ebc1063e1eaeaec` — `test: cover core integrity and completeness regressions` (`tests/test_core_x6_regressions.py`, `tests/test_matrix_freeze_resume.py`)
   4. `868b2c67ee6a98d4a5d83cc5ef280e79ca85c31b` — `docs: prepare integrated study for final release review` (`docs/EXTENSION_DECISIONS.md`, `README.md`, `CHANGELOG.md`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`)
   5. `06736271ef74134231baaa58df885a1f81e88c0e` — `test: isolate Block A CLI freeze-manifest guard test from real repo artifacts` (`tests/test_extension_a_x2b1.py`: cô lập lệnh `--generate-freeze-manifest` dùng file YAML unfrozen và `--out` trong `tmp_path` để tránh ghi đè `results/extended/a/manifests/freeze_manifest_a.json` khi chạy `pytest` trên clean Git tree; manifest lưu trữ đã được khôi phục nguyên bản `99cf3b28753e0a40e4dddcc84aff13fc0b208f817298737e151dac757c53c2eb` và kiểm chứng `7/7` inventory `PASS`)
-- **Commit tài liệu cuối cùng:** `docs: record clean-tree test isolation fix in X6 acceptance report` (`docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`).
+  6. `60263b0982e7e761d85c70b3d4041c4a2455fbe4` — `docs: record clean-tree test isolation fix in X6 acceptance report` (`docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`)
+- **Commit tài liệu mở PR cuối cùng:** `docs(release): finalize post-merge README, restoration guide, SHA256SUMS, and smoke-test report` (`README.md`, `CHANGELOG.md`, `docs/release/SHA256SUMS.txt`, `docs/release/RESTORATION_GUIDE.md`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`).
 - **Core Diff Review (`research/extended-study` vs `13870772`):**
   - Không thay đổi `configs/experiment.yaml`, `DECISIONS.md`, `run_experiment.py`, `src/models.py`, `src/noise.py`, `src/feature_selection.py`, `src/preprocessing.py`, `src/metrics.py`, `src/storage.py`.
   - Mọi thay đổi Core nằm gọn trong 4 file thuộc phạm vi F1/F2 (`src/data.py`, `src/config.py`, `src/runner.py`, `analyze_results.py`) + test suite + `README.md`.
@@ -172,7 +183,8 @@
 - **Head branch:** `research/extended-study`
 - **Merge strategy khuyến nghị:** **Merge commit (`git merge --no-ff`)** — **không** squash hoặc rebase, để bảo toàn nguyên vẹn toàn bộ các frozen commits (`b8acb26e`, `ef9aa47b`, `ba30588c`, `0bbac1d3`) trong lịch sử tổ tiên của `main` và giữ nguyên `v1.0.0-core` (`13870772`).
 - **Proposed PR Title:**  
-  `feat(extended-study)!: integrate Block A/E3/E4 study, X5 Rev1 handoff, and X6 Core F1/F2 hardening`
+  `feat(extended-study): integrate Block A/E3/E4 study, X5 Rev1 handoff, and X6 Core F1/F2 hardening`  
+  *(Không gắn `!` breaking-change marker ở tiêu đề PR; ghi rõ trong body thay đổi hành vi CLI của `analyze_results.py` trả exit code `1` khi thiếu/xung đột ma trận, kèm `--allow-incomplete` và giữ nguyên `--pilot-summary`.)*
 - **Proposed PR Description:**
   - **Research Scope:** Integrates Extended Study (`Block A` on `eye_movements` & `house_16H`; post-hoc `Block E4` feature-budget sensitivity; post-hoc `Block E3` sample-size sensitivity; `X5 Rev1` strictly offline integrated analysis — total `348` unique final predictors, `72` RF fits, `50` clean tuning fits, `2,459.02s` deduplicated CPU compute) alongside Core Study hardening (`v1.0.0-core` preserved intact).
   - **Core Findings & X6 Remediation:** Fixes `F1` (`validate_split_manifest` canonical `split_id`/partition/complement/row-ID checks + TOCTOU removal across `src/data.py`, `src/config.py`, `src/runner.py`, `src/ext_config.py`, `src/ext_e3.py`) and `F2` (completeness gate `FULL_MATRIX_PASS` with exit code `1` and elimination of `or 0.0` zero-imputation in `analyze_results.py` and shared plotting helpers).
@@ -194,7 +206,7 @@ Kiểm tra trực tiếp `6/6` archives và `ARCHIVE_DEPENDENCIES.json` xác nh�
 
 - **Tài liệu khuyến nghị đính kèm thêm (nếu được Technical Lead phê duyệt):**
   - `results/extended/integrated_rev1/EXTENSION_FINAL_REPORT.md` & `RESEARCH_FINDINGS.md` (đã nằm trong `X5_Rev1.zip`, có thể đính kèm bản đọc nhanh).
-  - `docs/X6_FINAL_ACCEPTANCE_REPORT.md` & `CHANGELOG.md` (từ repo tại merge commit `v2.0.0`).
+  - `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/release/SHA256SUMS.txt`, `docs/release/RESTORATION_GUIDE.md` & `CHANGELOG.md` (từ repo tại merge commit `v2.0.0`).
   - Slide thuyết trình `Rev4` (PDF, 25 slide chính + 15 phụ lục): **chưa có trong workspace repo** — chỉ đính kèm vào Release nếu Technical Lead cung cấp file PDF và phê duyệt phát hành.
 - **Lưu ý đối với `CS114_ML_Extension_Integrated_Handoff_X5.zip` (bản X5 cũ, SHA-256 `acf49f10...`):** Chỉ giữ làm historical audit archive (đã có `1` chuỗi `D:\CS114_ML` trong `ARTIFACT_INDEX.md` cũ và đã được sửa sạch trong `X5_Rev1.zip`); **không** đề xuất làm asset phát hành công khai `v2.0.0`.
 
