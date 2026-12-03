@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import hashlib
 import importlib
@@ -411,6 +412,8 @@ def generate_freeze_manifest(
     if repo_root is not None and not manifests_dir.is_absolute():
         manifests_dir = Path(repo_root) / manifests_dir
 
+    from src.data import validate_split_manifest
+
     dataset_snapshots: dict[str, str] = {}
     split_ids: dict[str, str] = {}
     selected_models = cfg["models"].get("selected", {})
@@ -422,8 +425,14 @@ def generate_freeze_manifest(
             raise FileNotFoundError(f"Missing split manifest for {ds!r}: {split_path}")
         with split_path.open("r", encoding="utf-8") as f:
             sp = json.load(f)
+        verified_sp = validate_split_manifest(
+            sp,
+            expected_dataset=ds,
+            require_snapshot_metadata=True,
+            split_path_label=str(split_path),
+        )
         dataset_snapshots[ds] = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
-        split_ids[ds] = str(sp["split_id"])
+        split_ids[ds] = str(verified_sp["split_id"])
 
     config_sha256 = compute_config_sha256(cfg)
     return {
@@ -449,8 +458,11 @@ def validate_freeze_manifest(
     requested_seeds: list[int],
     env_meta: dict[str, Any],
     repo_root: Path | None = None,
+    out_verified_splits: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed validation of freeze manifest, clean source tree, config, splits, and environment (A1, A4)."""
+    """Fail-closed validation of freeze manifest, clean source tree, config, splits, and environment (A1, A4, F1)."""
+    from src.data import validate_split_manifest
+
     if not manifest_path.exists():
         raise FileNotFoundError(f"Freeze manifest not found: {manifest_path}")
     with manifest_path.open("r", encoding="utf-8") as f:
@@ -501,10 +513,22 @@ def validate_freeze_manifest(
             raise FileNotFoundError(f"Missing split manifest for approved dataset {ds!r}: {split_path}")
         with split_path.open("r", encoding="utf-8") as f:
             sp = json.load(f)
+        expected_snap = manifest.get("dataset_snapshots", {}).get(ds)
+        expected_sid = manifest.get("split_ids", {}).get(ds)
         snap = str(sp.get("processed_snapshot_sha256", sp.get("snapshot_sha256")))
-        if manifest.get("dataset_snapshots", {}).get(ds) != snap:
+        if expected_snap != snap:
             raise ValueError(f"Dataset snapshot mismatch for {ds!r} against freeze manifest.")
-        if manifest.get("split_ids", {}).get(ds) != str(sp.get("split_id")):
+        if expected_sid != str(sp.get("split_id")):
             raise ValueError(f"Split ID mismatch for {ds!r} against freeze manifest.")
+        validate_split_manifest(
+            sp,
+            expected_dataset=ds,
+            expected_processed_snapshot_sha256=str(expected_snap) if expected_snap is not None else None,
+            expected_split_id=str(expected_sid) if expected_sid is not None else None,
+            require_snapshot_metadata=True,
+            split_path_label=str(split_path),
+        )
+        if out_verified_splits is not None:
+            out_verified_splits[ds] = copy.deepcopy(sp)
 
     return manifest

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -681,6 +683,277 @@ def _validate_feature_frame_for_modeling(
     return X
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_strict_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_split_manifest(
+    split_manifest: dict[str, Any],
+    *,
+    expected_dataset: str | None = None,
+    expected_processed_snapshot_sha256: str | None = None,
+    expected_split_id: str | None = None,
+    expected_n_rows: int | None = None,
+    expected_original_row_ids: Sequence[int] | None = None,
+    require_snapshot_metadata: bool = False,
+    split_path_label: str = "split_manifest",
+) -> dict[str, Any]:
+    """Validate canonical split_id, index schema/bounds/disjointness/partition, complements, counts, and row IDs (F1)."""
+    if not isinstance(split_manifest, dict):
+        raise ValueError(f"{split_path_label}: split manifest must be a JSON object.")
+
+    required_keys = (
+        "split_id",
+        "counts",
+        "split_seed",
+        "subsample_seed",
+        "train_cap",
+        "train_frac",
+        "val_frac",
+        "test_frac",
+        "train_full_indices",
+        "train_used_indices",
+        "train_discarded_indices",
+        "val_indices",
+        "test_indices",
+        "train_full_original_row_ids",
+        "train_used_original_row_ids",
+        "train_discarded_original_row_ids",
+        "val_original_row_ids",
+        "test_original_row_ids",
+    )
+    missing = [k for k in required_keys if k not in split_manifest]
+    if missing:
+        raise ValueError(f"{split_path_label}: missing required split fields {missing}.")
+
+    split_id_decl = split_manifest.get("split_id")
+    if not isinstance(split_id_decl, str) or not split_id_decl.strip():
+        raise ValueError(f"{split_path_label}: split_id must be a non-empty string.")
+
+    for key in ("split_seed", "subsample_seed", "train_cap"):
+        if not _is_strict_int(split_manifest[key]):
+            raise ValueError(f"{split_path_label}: {key!r} must be an integer, got {split_manifest[key]!r}.")
+    train_cap = int(split_manifest["train_cap"])
+    if train_cap <= 0:
+        raise ValueError(f"{split_path_label}: train_cap must be positive, got {train_cap}.")
+
+    for key in ("train_frac", "val_frac", "test_frac"):
+        val = split_manifest[key]
+        if not _is_strict_number(val) or float(val) <= 0.0:
+            raise ValueError(f"{split_path_label}: {key!r} must be a positive finite number, got {val!r}.")
+    frac_sum = (
+        float(split_manifest["train_frac"])
+        + float(split_manifest["val_frac"])
+        + float(split_manifest["test_frac"])
+    )
+    if not math.isclose(frac_sum, 1.0, abs_tol=1e-9):
+        raise ValueError(f"{split_path_label}: split fractions must sum to 1.0, got {frac_sum}.")
+
+    ds_val = split_manifest.get("dataset")
+    if require_snapshot_metadata or expected_dataset is not None or "dataset" in split_manifest:
+        if not isinstance(ds_val, str) or not ds_val.strip():
+            raise ValueError(f"{split_path_label}: 'dataset' must be a non-empty string.")
+        if expected_dataset is not None and ds_val != expected_dataset:
+            raise ValueError(
+                f"{split_path_label}: dataset mismatch: manifest={ds_val!r} != expected={expected_dataset!r}."
+            )
+
+    snap_val = split_manifest.get("processed_snapshot_sha256", split_manifest.get("snapshot_sha256"))
+    if require_snapshot_metadata or expected_processed_snapshot_sha256 is not None:
+        if not isinstance(snap_val, str) or not snap_val.strip():
+            raise ValueError(f"{split_path_label}: missing processed_snapshot_sha256.")
+        if expected_processed_snapshot_sha256 is not None and snap_val != expected_processed_snapshot_sha256:
+            raise ValueError(
+                f"{split_path_label}: processed_snapshot_sha256 mismatch: manifest={snap_val!r} != expected={expected_processed_snapshot_sha256!r}."
+            )
+
+    counts = split_manifest.get("counts")
+    if not isinstance(counts, dict):
+        raise ValueError(f"{split_path_label}: 'counts' must be a mapping.")
+    required_count_keys = ("n_total", "n_train_full", "n_train_used", "n_train_discarded", "n_val", "n_test")
+    for ck in required_count_keys:
+        if ck not in counts or not _is_strict_int(counts[ck]) or int(counts[ck]) < 0:
+            raise ValueError(f"{split_path_label}: counts[{ck!r}] must be a non-negative integer, got {counts.get(ck)!r}.")
+
+    n_total = int(counts["n_total"])
+    if n_total <= 0:
+        raise ValueError(f"{split_path_label}: counts['n_total'] must be positive, got {n_total}.")
+    if "n_rows_processed" in split_manifest:
+        nrp = split_manifest["n_rows_processed"]
+        if not _is_strict_int(nrp) or int(nrp) != n_total:
+            raise ValueError(
+                f"{split_path_label}: n_rows_processed={nrp!r} does not match counts['n_total']={n_total}."
+            )
+    if expected_n_rows is not None and n_total != int(expected_n_rows):
+        raise ValueError(
+            f"{split_path_label}: n_total={n_total} does not match dataset row count={int(expected_n_rows)}."
+        )
+
+    index_keys = (
+        "train_full_indices",
+        "train_used_indices",
+        "train_discarded_indices",
+        "val_indices",
+        "test_indices",
+    )
+    for key in index_keys:
+        arr = split_manifest[key]
+        if not isinstance(arr, list):
+            raise ValueError(f"{split_path_label}: {key!r} must be a list of integers.")
+        for pos_i, val in enumerate(arr):
+            if not _is_strict_int(val):
+                raise ValueError(f"{split_path_label}: {key!r}[{pos_i}] must be a strict int, got {val!r}.")
+            if val < 0 or val >= n_total:
+                raise ValueError(
+                    f"{split_path_label}: {key!r}[{pos_i}]={val} out of bounds [0, {n_total})."
+                )
+        if len(set(arr)) != len(arr):
+            raise ValueError(f"{split_path_label}: {key!r} contains duplicate indices.")
+        if any(arr[i] >= arr[i + 1] for i in range(len(arr) - 1)):
+            raise ValueError(f"{split_path_label}: {key!r} must be strictly increasing.")
+
+    tf_idx = split_manifest["train_full_indices"]
+    tu_idx = split_manifest["train_used_indices"]
+    td_idx = split_manifest["train_discarded_indices"]
+    va_idx = split_manifest["val_indices"]
+    te_idx = split_manifest["test_indices"]
+
+    if not tf_idx or not tu_idx or not va_idx or not te_idx:
+        raise ValueError(f"{split_path_label}: train_full, train_used, val, and test splits must be non-empty.")
+    if len(tu_idx) > train_cap:
+        raise ValueError(f"{split_path_label}: len(train_used_indices)={len(tu_idx)} exceeds train_cap={train_cap}.")
+
+    set_tf = set(tf_idx)
+    set_tu = set(tu_idx)
+    set_td = set(td_idx)
+    set_va = set(va_idx)
+    set_te = set(te_idx)
+
+    if not set_tf.isdisjoint(set_va):
+        raise ValueError(f"{split_path_label}: overlap detected between train_full_indices and val_indices.")
+    if not set_tf.isdisjoint(set_te):
+        raise ValueError(f"{split_path_label}: overlap detected between train_full_indices and test_indices.")
+    if not set_va.isdisjoint(set_te):
+        raise ValueError(f"{split_path_label}: overlap detected between val_indices and test_indices.")
+
+    union_all = set_tf | set_va | set_te
+    if len(tf_idx) + len(va_idx) + len(te_idx) != n_total or union_all != set(range(n_total)):
+        raise ValueError(
+            f"{split_path_label}: train_full/val/test indices do not form an exact partition of [0, {n_total})."
+        )
+
+    if not set_tu.issubset(set_tf):
+        raise ValueError(f"{split_path_label}: train_used_indices is not a subset of train_full_indices.")
+    if not set_tu.isdisjoint(set_td) or set_td != (set_tf - set_tu):
+        raise ValueError(
+            f"{split_path_label}: train_discarded_indices does not match exact complement train_full \\ train_used."
+        )
+
+    expected_counts = {
+        "n_total": n_total,
+        "n_train_full": len(tf_idx),
+        "n_train_used": len(tu_idx),
+        "n_train_discarded": len(td_idx),
+        "n_val": len(va_idx),
+        "n_test": len(te_idx),
+    }
+    for ck, cv in expected_counts.items():
+        if int(counts[ck]) != cv:
+            raise ValueError(f"{split_path_label}: counts[{ck!r}]={counts[ck]} != expected {cv}.")
+
+    pair_keys = (
+        ("train_full_indices", "train_full_original_row_ids"),
+        ("train_used_indices", "train_used_original_row_ids"),
+        ("train_discarded_indices", "train_discarded_original_row_ids"),
+        ("val_indices", "val_original_row_ids"),
+        ("test_indices", "test_original_row_ids"),
+    )
+    for idx_key, orig_key in pair_keys:
+        orig_arr = split_manifest[orig_key]
+        if not isinstance(orig_arr, list):
+            raise ValueError(f"{split_path_label}: {orig_key!r} must be a list of integers.")
+        if len(orig_arr) != len(split_manifest[idx_key]):
+            raise ValueError(
+                f"{split_path_label}: length mismatch between {idx_key!r} ({len(split_manifest[idx_key])}) and {orig_key!r} ({len(orig_arr)})."
+            )
+        for pos_i, val in enumerate(orig_arr):
+            if not _is_strict_int(val) or val < 0:
+                raise ValueError(
+                    f"{split_path_label}: {orig_key!r}[{pos_i}] must be a non-negative strict int, got {val!r}."
+                )
+        if len(set(orig_arr)) != len(orig_arr):
+            raise ValueError(f"{split_path_label}: {orig_key!r} contains duplicate original row IDs.")
+
+    tf_orig = split_manifest["train_full_original_row_ids"]
+    tu_orig = split_manifest["train_used_original_row_ids"]
+    td_orig = split_manifest["train_discarded_original_row_ids"]
+    va_orig = split_manifest["val_original_row_ids"]
+    te_orig = split_manifest["test_original_row_ids"]
+
+    set_tf_orig, set_va_orig, set_te_orig = set(tf_orig), set(va_orig), set(te_orig)
+    if not (set_tf_orig.isdisjoint(set_va_orig) and set_tf_orig.isdisjoint(set_te_orig) and set_va_orig.isdisjoint(set_te_orig)):
+        raise ValueError(f"{split_path_label}: original_row_ids across train_full/val/test overlap.")
+
+    pos_to_orig = {p: o for p, o in zip(tf_idx, tf_orig)}
+    if [pos_to_orig[p] for p in tu_idx] != tu_orig:
+        raise ValueError(f"{split_path_label}: train_used_original_row_ids does not align with train_full mapping.")
+    if [pos_to_orig[p] for p in td_idx] != td_orig:
+        raise ValueError(f"{split_path_label}: train_discarded_original_row_ids does not align with train_full mapping.")
+
+    if expected_original_row_ids is not None:
+        exp_orig_list = [int(v) for v in expected_original_row_ids]
+        if len(exp_orig_list) != n_total:
+            raise ValueError(
+                f"{split_path_label}: live original_row_ids length ({len(exp_orig_list)}) != n_total ({n_total})."
+            )
+        for idx_key, orig_key in pair_keys:
+            actual_slice = [exp_orig_list[p] for p in split_manifest[idx_key]]
+            if actual_slice != split_manifest[orig_key]:
+                raise ValueError(
+                    f"{split_path_label}: live dataset {orig_key!r} mismatch against manifest."
+                )
+
+    split_core = {
+        "split_seed": int(split_manifest["split_seed"]),
+        "subsample_seed": int(split_manifest["subsample_seed"]),
+        "train_cap": train_cap,
+        "train_frac": float(split_manifest["train_frac"]),
+        "val_frac": float(split_manifest["val_frac"]),
+        "test_frac": float(split_manifest["test_frac"]),
+        "train_full_indices": tf_idx,
+        "train_used_indices": tu_idx,
+        "val_indices": va_idx,
+        "test_indices": te_idx,
+        "train_full_original_row_ids": tf_orig,
+        "train_used_original_row_ids": tu_orig,
+        "val_original_row_ids": va_orig,
+        "test_original_row_ids": te_orig,
+    }
+    split_digest = hashlib.sha256(
+        json.dumps(split_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    recomputed_split_id = f"split_{split_digest}"
+    if split_id_decl != recomputed_split_id:
+        raise ValueError(
+            f"{split_path_label}: canonical split_id mismatch: declared={split_id_decl!r}, recomputed={recomputed_split_id!r}."
+        )
+    if expected_split_id is not None and recomputed_split_id != expected_split_id:
+        raise ValueError(
+            f"{split_path_label}: split_id mismatch against frozen manifest: recomputed={recomputed_split_id!r}, expected={expected_split_id!r}."
+        )
+
+    return {
+        "split_id": recomputed_split_id,
+        "split_core": split_core,
+        "counts": expected_counts,
+        "n_rows_processed": n_total,
+    }
+
+
 def build_training_bundle(
     dataset_name: str,
     openml_id: int,
@@ -688,25 +961,35 @@ def build_training_bundle(
     y_series: pd.Series,
     split_manifest: dict[str, Any],
     cfg: dict[str, Any],
+    *,
+    expected_original_row_ids: Sequence[int] | None = None,
+    expected_split_id: str | None = None,
+    expected_processed_snapshot_sha256: str | None = None,
 ) -> TrainingBundle:
     """Build TrainingBundle containing train subsample and validation only (no holdout test)."""
     X = _validate_feature_frame_for_modeling(X_df, cfg, dataset_name=dataset_name)
     y, target_mapping = encode_binary_target(y_series)
     snapshot_sha256 = compute_dataframe_snapshot_sha256(X_df, y_series)
 
+    verified = validate_split_manifest(
+        split_manifest,
+        expected_dataset=dataset_name if "dataset" in split_manifest else None,
+        expected_processed_snapshot_sha256=expected_processed_snapshot_sha256,
+        expected_split_id=expected_split_id,
+        expected_n_rows=int(len(y)),
+        expected_original_row_ids=expected_original_row_ids,
+        split_path_label=f"build_training_bundle({dataset_name})",
+    )
+
     train_idx = np.asarray(split_manifest["train_used_indices"], dtype=np.int64)
     val_idx = np.asarray(split_manifest["val_indices"], dtype=np.int64)
-    train_orig = np.asarray(
-        split_manifest.get("train_used_original_row_ids", train_idx), dtype=np.int64
-    )
-    val_orig = np.asarray(
-        split_manifest.get("val_original_row_ids", val_idx), dtype=np.int64
-    )
+    train_orig = np.asarray(split_manifest["train_used_original_row_ids"], dtype=np.int64)
+    val_orig = np.asarray(split_manifest["val_original_row_ids"], dtype=np.int64)
     return TrainingBundle(
         dataset=dataset_name,
         openml_id=int(openml_id),
         snapshot_sha256=snapshot_sha256,
-        split_id=str(split_manifest["split_id"]),
+        split_id=verified["split_id"],
         feature_names=tuple(str(c) for c in X_df.columns),
         d0=int(X.shape[1]),
         X_train=X[train_idx],
@@ -715,7 +998,7 @@ def build_training_bundle(
         X_val=X[val_idx],
         y_val=y[val_idx],
         row_ids_val=val_orig,
-        n_train_full=int(split_manifest["counts"]["n_train_full"]),
+        n_train_full=int(verified["counts"]["n_train_full"]),
         n_train_used=int(len(train_idx)),
         target_mapping=target_mapping,
     )
@@ -728,21 +1011,33 @@ def build_holdout_bundle(
     y_series: pd.Series,
     split_manifest: dict[str, Any],
     cfg: dict[str, Any],
+    *,
+    expected_original_row_ids: Sequence[int] | None = None,
+    expected_split_id: str | None = None,
+    expected_processed_snapshot_sha256: str | None = None,
 ) -> HoldoutBundle:
     """Build HoldoutBundle containing test split only (restricted to authorized final runs)."""
     X = _validate_feature_frame_for_modeling(X_df, cfg, dataset_name=dataset_name)
     y, _ = encode_binary_target(y_series)
     snapshot_sha256 = compute_dataframe_snapshot_sha256(X_df, y_series)
 
-    test_idx = np.asarray(split_manifest["test_indices"], dtype=np.int64)
-    test_orig = np.asarray(
-        split_manifest.get("test_original_row_ids", test_idx), dtype=np.int64
+    verified = validate_split_manifest(
+        split_manifest,
+        expected_dataset=dataset_name if "dataset" in split_manifest else None,
+        expected_processed_snapshot_sha256=expected_processed_snapshot_sha256,
+        expected_split_id=expected_split_id,
+        expected_n_rows=int(len(y)),
+        expected_original_row_ids=expected_original_row_ids,
+        split_path_label=f"build_holdout_bundle({dataset_name})",
     )
+
+    test_idx = np.asarray(split_manifest["test_indices"], dtype=np.int64)
+    test_orig = np.asarray(split_manifest["test_original_row_ids"], dtype=np.int64)
     return HoldoutBundle(
         dataset=dataset_name,
         openml_id=int(openml_id),
         snapshot_sha256=snapshot_sha256,
-        split_id=str(split_manifest["split_id"]),
+        split_id=verified["split_id"],
         feature_names=tuple(str(c) for c in X_df.columns),
         X_test=X[test_idx],
         y_test=y[test_idx],
@@ -753,6 +1048,10 @@ def build_holdout_bundle(
 def load_training_bundle_for_dataset(
     dataset_name: str,
     cfg: dict[str, Any],
+    *,
+    verified_split_manifest: dict[str, Any] | None = None,
+    expected_split_id: str | None = None,
+    expected_processed_snapshot_sha256: str | None = None,
 ) -> tuple[TrainingBundle, dict[str, Any]]:
     """Load cached dataset, apply approved duplicate policy, verify split manifest, and return TrainingBundle ONLY."""
     ds_map = {**cfg.get("datasets", {}), **cfg.get("fallbacks", {})}
@@ -777,14 +1076,21 @@ def load_training_bundle_for_dataset(
         X_df, y_series, duplicate_policy, sentinel_value=sentinel_val
     )
     processed_snapshot_sha256 = compute_dataframe_snapshot_sha256(X_proc, y_proc)
+    if (
+        expected_processed_snapshot_sha256 is not None
+        and processed_snapshot_sha256 != expected_processed_snapshot_sha256
+    ):
+        raise ValueError(
+            f"Live dataset snapshot mismatch for {dataset_name!r}: actual={processed_snapshot_sha256!r} != expected={expected_processed_snapshot_sha256!r}."
+        )
 
-    if split_path.exists():
+    if verified_split_manifest is not None:
+        split_manifest = copy.deepcopy(verified_split_manifest)
+        split_label = str(split_path)
+    elif split_path.exists():
         with split_path.open("r", encoding="utf-8") as f:
             split_manifest = json.load(f)
-        if split_manifest.get("processed_snapshot_sha256", split_manifest.get("snapshot_sha256")) != processed_snapshot_sha256:
-            raise ValueError(
-                f"Split manifest snapshot mismatch for {dataset_name!r}; re-run --preflight."
-            )
+        split_label = str(split_path)
     else:
         y_encoded, _ = encode_binary_target(y_proc)
         split_cfg = cfg["split"]
@@ -798,6 +1104,21 @@ def load_training_bundle_for_dataset(
             split_seed=int(split_cfg["split_seed"]),
             subsample_seed=int(split_cfg["subsample_seed"]),
         )
+        split_label = f"generated_split({dataset_name})"
+
+    validate_split_manifest(
+        split_manifest,
+        expected_dataset=dataset_name if "dataset" in split_manifest else None,
+        expected_processed_snapshot_sha256=(
+            processed_snapshot_sha256
+            if (verified_split_manifest is not None or split_path.exists())
+            else None
+        ),
+        expected_split_id=expected_split_id,
+        expected_n_rows=int(len(y_proc)),
+        expected_original_row_ids=dedup_info["kept_original_row_ids"],
+        split_path_label=split_label,
+    )
 
     bundle = build_training_bundle(
         dataset_name=dataset_name,
@@ -806,6 +1127,13 @@ def load_training_bundle_for_dataset(
         y_series=y_proc,
         split_manifest=split_manifest,
         cfg=cfg,
+        expected_original_row_ids=dedup_info["kept_original_row_ids"],
+        expected_split_id=expected_split_id,
+        expected_processed_snapshot_sha256=(
+            processed_snapshot_sha256
+            if (verified_split_manifest is not None or split_path.exists())
+            else None
+        ),
     )
     provenance = {
         "dataset": dataset_name,

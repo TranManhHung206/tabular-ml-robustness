@@ -34,3 +34,11 @@ Các tài liệu nguồn được giữ nguyên. Tên đề tài chính thức k
 ## 4. Kết thúc mỗi milestone
 
 Báo cáo: (1) mục tiêu và trạng thái DONE/PARTIAL/BLOCKED; (2) file thay đổi và lý do; (3) lệnh đã chạy, kết quả thật (pass/fail/not run), vị trí artifacts; (4) checklist ID đã kiểm chứng, điểm chưa kiểm chứng; (5) assumption, deviation, blocker và ảnh hưởng; (6) bước tiếp theo đề xuất. Self-review diff, kiểm tra leakage/alias/resume nếu liên quan. Dừng ở ranh giới milestone, không tự chuyển bước. Các thay đổi khoa học cần approval và cập nhật quyết định; không tự sửa nguồn để che mâu thuẫn.
+
+## Extended Study (research/extended-study only)
+
+Khi nhiệm vụ liên quan Extended Study, đọc thêm `docs/EXTENSION_AGENT_RULES.md`,
+`docs/EXTENDED_STUDY_PLAN.md`, `docs/EXTENSION_PROTOCOL.md` và
+`docs/EXTENSION_VERIFICATION_CHECKLIST.md`. Quy tắc planning chỉ cho phép tạo
+`docs/EXTENSION_IMPLEMENTATION_PLAN.md` trong phase extension. Không ghi đè core plan,
+config hoặc artifacts. Quy tắc extension chuyên biệt không thay đổi core protocol.
