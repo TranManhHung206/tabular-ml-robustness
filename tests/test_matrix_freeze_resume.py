@@ -159,8 +159,17 @@ def test_v52_v55_a1_a4_freeze_manifest_fail_closed_and_clean_tree(tmp_path: Path
     }
     manifests_dir = tmp_path / "results" / "manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
+    y_stub = __import__("numpy").array([0, 1] * 20, dtype=__import__("numpy").int64)
+    real_split = create_fixed_splits(y_stub, train_cap=10000)
     (manifests_dir / "split_pol.json").write_text(
-        json.dumps({"processed_snapshot_sha256": "snap_pol_123", "split_id": "split_pol_abc"}),
+        json.dumps(
+            {
+                "dataset": "pol",
+                "processed_snapshot_sha256": "snap_pol_123",
+                "n_rows_processed": int(len(y_stub)),
+                **real_split,
+            }
+        ),
         encoding="utf-8",
     )
 
