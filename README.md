@@ -34,6 +34,7 @@ ML_experiment/
 │   ├── extension_e3.yaml            # Frozen Block E3 config (sample-size sensitivity)
 │   └── extension_e4.yaml            # Frozen Block E4 config (feature-budget sensitivity)
 ├── data/README.md                   # OpenML dataset IDs & cache policy (data/cache/ is gitignored)
+├── .gitattributes                   # Enforces LF line endings on /configs/*.yaml and /DECISIONS.md (X5-C2/raw-SHA256 contract)
 ├── docs/                            # Core/Extension protocols, specs, decisions, X6_FINAL_ACCEPTANCE_REPORT.md & release/ (SHA256SUMS.txt, RESTORATION_GUIDE.md)
 ├── notebooks/kaggle_runner.ipynb    # Thin fallback runner (NOT RUN; Local CPU is primary per D14)
 ├── results/                         # Gitignored artifacts & handoff archives (NOT included in git clone)
@@ -98,7 +99,7 @@ python -m pip check
 > [!IMPORTANT]
 > **Gitignored Artifacts Warning:** `results/` and `data/cache/` are intentionally gitignored. A fresh `git clone` contains **source code, configs, tests, and documentation only** — it does **not** automatically populate historical raw runs, split manifests, or cached OpenML datasets.
 >
-> To **verify or reproduce offline analyses** from archived bundles on a fresh clone, obtain all **5 proposed release archives** (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`), clone with LF line endings preserved (`git clone -c core.autocrlf=false ...`), verify checksums against [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), and extract only the `results/` subtree following [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md) (which also documents the non-final `results/pilot/` Core v1.0→v1.1 archive scope note).
+> To **verify or reproduce offline analyses** from archived bundles on a fresh clone, obtain all **6 proposed release archives** (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`, and `CS114_ML_Core_Pilot_Supplement_v1.1.zip`), verify checksums against [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), and safely extract the `results/` subtree following [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md). Root [`.gitattributes`](.gitattributes) automatically preserves LF line endings for `/configs/*.yaml` and `/DECISIONS.md` even on Windows (`core.autocrlf=true`).
 
 ### A. Offline Verification Commands (No Training / No OpenML Downloads)
 
