@@ -1107,9 +1107,22 @@ def _plot_integrated_figures(
     e1_lkp = {(r["dataset"], r["model"]): r for r in summary_e1}
     cohort_by_ds = {r["dataset"]: r["cohort"] for r in summary_e1}
     for idx, mod in enumerate(MODEL_ORDER):
-        means = [e1_lkp[(ds, mod)]["test_accuracy_mean"] or 0.0 for ds in e1_e2_datasets]
-        sds = [e1_lkp[(ds, mod)]["test_accuracy_sd"] or 0.0 for ds in e1_e2_datasets]
-        ax1.bar(x1 + (idx - 1.5) * w, means, w, yerr=sds, capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+        labeled = False
+        for d_idx, ds in enumerate(e1_e2_datasets):
+            row = e1_lkp[(ds, mod)]
+            m_val = row["test_accuracy_mean"]
+            sd_val = row["test_accuracy_sd"]
+            xpos = float(x1[d_idx] + (idx - 1.5) * w)
+            if m_val is None:
+                ax1.text(xpos, 0.03, "NA", ha="center", va="bottom", fontsize=7, color="#b00020")
+                continue
+            m_f = float(m_val)
+            ax1.bar(xpos, m_f, w, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod] if not labeled else None)
+            labeled = True
+            if sd_val is not None:
+                ax1.errorbar([xpos], [m_f], yerr=[float(sd_val)], fmt="none", ecolor="black", capsize=3)
+        if not labeled:
+            ax1.bar([], [], w, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
     ax1.set_xticks(x1)
     ax1.set_xticklabels([f"{ds}\n({'Core' if cohort_by_ds[ds] == 'core' else 'Ext-A'})" for ds in e1_e2_datasets])
     ax1.set_ylabel("Test Accuracy (proportion, Mean ± Sample SD, n=3)")
@@ -1134,9 +1147,17 @@ def _plot_integrated_figures(
     for ax, ds in zip(axes2, e1_e2_datasets):
         tag = "Core" if cohort_by_ds[ds] == "core" else "Ext-A"
         for mod in MODEL_ORDER:
-            ys = [e2_lkp[(ds, c, mod)]["test_accuracy_mean"] for c in NOISE_ORDER]
-            es = [e2_lkp[(ds, c, mod)]["test_accuracy_sd"] or 0.0 for c in NOISE_ORDER]
-            ax.errorbar(xs_noise, ys, yerr=es, marker="o", capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            rows = [e2_lkp[(ds, c, mod)] for c in NOISE_ORDER]
+            ys = [float(r["test_accuracy_mean"]) if r["test_accuracy_mean"] is not None else np.nan for r in rows]
+            ax.plot(xs_noise, ys, marker="o", color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            err_pts = [
+                (xv, float(r["test_accuracy_mean"]), float(r["test_accuracy_sd"]))
+                for xv, r in zip(xs_noise, rows)
+                if r["test_accuracy_mean"] is not None and r["test_accuracy_sd"] is not None
+            ]
+            if err_pts:
+                vx, vy, ve = zip(*err_pts)
+                ax.errorbar(vx, vy, yerr=ve, fmt="none", ecolor=MODEL_COLORS[mod], capsize=3)
         title_suffix = " [Negative Δ_RF]" if ds == "eye_movements" else ""
         ax.set_title(f"{ds} ({tag}){title_suffix}", fontsize=9.5)
         ax.set_xlabel("Added Noise (% of d0)")
@@ -1162,18 +1183,32 @@ def _plot_integrated_figures(
     exp_x_pts, exp_y_pts = [], []
     for i, c in enumerate(noisy_conds):
         xpos = x3 + (i - 1) * w3
-        drfs = [p_lkp[(ds, "E2", c)]["delta_vs_mlp_pp_mean"] or 0.0 for ds in e1_e2_datasets]
-        drf_sd = [p_lkp[(ds, "E2", c)]["delta_vs_mlp_pp_sd"] or 0.0 for ds in e1_e2_datasets]
-        ax3a.bar(xpos, drfs, w3, yerr=drf_sd, capsize=3, color=noise_bar_colors[c], label=c)
-
-        drks = [p_lkp[(ds, "E2", c)]["delta_ranking_pp_mean"] or 0.0 for ds in e1_e2_datasets]
-        drk_sd = [p_lkp[(ds, "E2", c)]["delta_ranking_pp_sd"] or 0.0 for ds in e1_e2_datasets]
-        ax3b.bar(xpos, drks, w3, yerr=drk_sd, capsize=3, color=noise_bar_colors[c], label=c)
-
-        rets = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["retention_mean"] or 0.0 for ds in e1_e2_datasets]
-        ret_sd = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["retention_sd"] or 0.0 for ds in e1_e2_datasets]
+        labeled_a = labeled_b = labeled_c = False
+        for xp, ds in zip(xpos, e1_e2_datasets):
+            pr = p_lkp[(ds, "E2", c)]
+            drf = pr["delta_vs_mlp_pp_mean"]
+            drf_s = pr["delta_vs_mlp_pp_sd"]
+            if drf is not None:
+                ax3a.bar(float(xp), float(drf), w3, color=noise_bar_colors[c], label=c if not labeled_a else None)
+                labeled_a = True
+                if drf_s is not None:
+                    ax3a.errorbar([float(xp)], [float(drf)], yerr=[float(drf_s)], fmt="none", ecolor="black", capsize=3)
+            drk = pr["delta_ranking_pp_mean"]
+            drk_s = pr["delta_ranking_pp_sd"]
+            if drk is not None:
+                ax3b.bar(float(xp), float(drk), w3, color=noise_bar_colors[c], label=c if not labeled_b else None)
+                labeled_b = True
+                if drk_s is not None:
+                    ax3b.errorbar([float(xp)], [float(drk)], yerr=[float(drk_s)], fmt="none", ecolor="black", capsize=3)
+            dr = d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]
+            ret = dr["retention_mean"]
+            ret_s = dr["retention_sd"]
+            if ret is not None:
+                ax3c.bar(float(xp), float(ret), w3, color=noise_bar_colors[c], label=c if not labeled_c else None)
+                labeled_c = True
+                if ret_s is not None:
+                    ax3c.errorbar([float(xp)], [float(ret)], yerr=[float(ret_s)], fmt="none", ecolor="black", capsize=3)
         exps = [d_lkp[("E1_E2_INTEGRATED", "E2", ds, "10k_cap", c, "rf_filter")]["expected_random_retention"] for ds in e1_e2_datasets]
-        ax3c.bar(xpos, rets, w3, yerr=ret_sd, capsize=3, color=noise_bar_colors[c], label=c)
         exp_x_pts.extend(list(xpos))
         exp_y_pts.extend([float(v) for v in exps])
 
@@ -1224,10 +1259,18 @@ def _plot_integrated_figures(
         ]
         for mod in MODEL_ORDER:
             sub = sorted([r for r in summary_e3 if r["dataset"] == ds and r["condition"] == "N100" and r["model"] == mod], key=lambda r: int(r["n_train"]))
-            xs = [int(r["n_train"]) for r in sub]
-            ys = [float(r["test_accuracy_mean"]) for r in sub]
-            es = [float(r["test_accuracy_sd"] or 0.0) for r in sub]
-            ax_top.errorbar(xs, ys, yerr=es, marker="o", capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            xs = [int(r["n_train"]) for r in sub if r["test_accuracy_mean"] is not None]
+            ys = [float(r["test_accuracy_mean"]) for r in sub if r["test_accuracy_mean"] is not None]
+            if xs:
+                ax_top.plot(xs, ys, marker="o", color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            err_pts = [
+                (int(r["n_train"]), float(r["test_accuracy_mean"]), float(r["test_accuracy_sd"]))
+                for r in sub
+                if r["test_accuracy_mean"] is not None and r["test_accuracy_sd"] is not None
+            ]
+            if err_pts:
+                ex, ey, ee = zip(*err_pts)
+                ax_top.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=MODEL_COLORS[mod], capsize=3)
         ax_top.axvline(10000, color="gray", linestyle=":", linewidth=1.2, label="10k* (Core Anchor)" if col_i == 0 else None)
         ax_top.set_xscale("log")
         ax_top.xaxis.set_minor_formatter(NullFormatter())
@@ -1246,9 +1289,18 @@ def _plot_integrated_figures(
             ("delta_ranking_pp_mean", "delta_ranking_pp_sd", "Δ_Ranking = RF − Random (pp)", "#9467bd"),
             ("degradation_mlp_pp_mean", "degradation_mlp_pp_sd", "MLP N0−N100 Degrad. (pp)", MODEL_COLORS["mlp"]),
         ):
-            ys_p = [float(r[km]) for r in size_rows]
-            es_p = [float(r[ks] or 0.0) for r in size_rows]
-            ax_bot.errorbar(xs_p, ys_p, yerr=es_p, marker="s", capsize=3, color=col, label=lbl)
+            pts_p = [(int(r["n_train"]), float(r[km])) for r in size_rows if r[km] is not None]
+            if pts_p:
+                vx, vy = zip(*pts_p)
+                ax_bot.plot(vx, vy, marker="s", color=col, label=lbl)
+            err_p = [
+                (int(r["n_train"]), float(r[km]), float(r[ks]))
+                for r in size_rows
+                if r[km] is not None and r[ks] is not None
+            ]
+            if err_p:
+                ex, ey, ee = zip(*err_p)
+                ax_bot.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=col, capsize=3)
         ax_bot.axvline(10000, color="gray", linestyle=":", linewidth=1.2)
         ax_bot.axhline(0.0, color="black", linestyle="--", linewidth=0.9)
         ax_bot.set_xscale("log")
@@ -1275,10 +1327,18 @@ def _plot_integrated_figures(
     for ax, ds in zip(axes5, e4_datasets):
         for mod in ("rf_filter", "random_selection"):
             sub = sorted([r for r in summary_e4 if r["dataset"] == ds and r["model"] == mod], key=lambda r: float(r["budget_ratio"]))
-            xs = [100.0 * float(r["budget_ratio"]) for r in sub]
-            ys = [float(r["test_accuracy_mean"]) for r in sub]
-            es = [float(r["test_accuracy_sd"] or 0.0) for r in sub]
-            ax.errorbar(xs, ys, yerr=es, marker="o", capsize=3, color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            xs = [100.0 * float(r["budget_ratio"]) for r in sub if r["test_accuracy_mean"] is not None]
+            ys = [float(r["test_accuracy_mean"]) for r in sub if r["test_accuracy_mean"] is not None]
+            if xs:
+                ax.plot(xs, ys, marker="o", color=MODEL_COLORS[mod], label=MODEL_LABELS[mod])
+            err_pts = [
+                (100.0 * float(r["budget_ratio"]), float(r["test_accuracy_mean"]), float(r["test_accuracy_sd"]))
+                for r in sub
+                if r["test_accuracy_mean"] is not None and r["test_accuracy_sd"] is not None
+            ]
+            if err_pts:
+                ex, ey, ee = zip(*err_pts)
+                ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=MODEL_COLORS[mod], capsize=3)
         ref_accs = [float(r["test_accuracy"]) for r in full_mlp_e4 if r["source_dataset"] == ds]
         ref_ag = aggregate_mean_sd(ref_accs)
         ax.axhline(float(ref_ag["mean"]), color=MODEL_COLORS["mlp"], linestyle="--", linewidth=1.3, label=f"Core Full MLP Ref ({ref_ag['mean']:.3f})")

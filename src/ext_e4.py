@@ -2203,13 +2203,21 @@ def _plot_e4_figures(
         axes1 = [axes1]
     lookup = {(r["dataset"], float(r["budget_ratio"]), r["model"]): r for r in summary_e4}
     for ax, ds in zip(axes1, datasets):
-        for model, label, marker in (("rf_filter", "RF-Filter MLP", "o"), ("random_selection", "Random-Selection MLP", "s")):
+        for m_idx, (model, label, marker) in enumerate((("rf_filter", "RF-Filter MLP", "o"), ("random_selection", "Random-Selection MLP", "s"))):
+            color = f"C{m_idx}"
             pts = [lookup.get((ds, q, model)) for q in ratios]
             vx = [int(round(q * 100)) for q, p in zip(ratios, pts) if p and p["test_accuracy_mean"] is not None]
-            vy = [p["test_accuracy_mean"] for p in pts if p and p["test_accuracy_mean"] is not None]
-            ve = [(p["test_accuracy_sd"] or 0.0) for p in pts if p and p["test_accuracy_mean"] is not None]
+            vy = [float(p["test_accuracy_mean"]) for p in pts if p and p["test_accuracy_mean"] is not None]
             if vx:
-                ax.errorbar(vx, vy, yerr=ve, marker=marker, capsize=3, label=label)
+                ax.plot(vx, vy, marker=marker, color=color, label=label)
+                err_pts = [
+                    (int(round(q * 100)), float(p["test_accuracy_mean"]), float(p["test_accuracy_sd"]))
+                    for q, p in zip(ratios, pts)
+                    if p and p["test_accuracy_mean"] is not None and p["test_accuracy_sd"] is not None
+                ]
+                if err_pts:
+                    ex, ey, ee = zip(*err_pts)
+                    ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=color, capsize=3)
         mlp_vals = [float(r["test_accuracy"]) for r in full_mlp_refs if r["source_dataset"] == ds]
         if mlp_vals:
             mlp_agg = aggregate_mean_sd(mlp_vals)
@@ -2231,14 +2239,30 @@ def _plot_e4_figures(
     p_lookup = {(r["dataset"], float(r["budget_ratio"])): r for r in paired_rows}
     for ax, ds in zip(axes2, datasets):
         pts = [p_lookup.get((ds, q)) for q in ratios]
-        vx = [int(round(q * 100)) for q, p in zip(ratios, pts) if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None]
-        y_rf = [p["delta_rf_vs_full_mlp_pp_mean"] for p in pts if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None]
-        e_rf = [(p["delta_rf_vs_full_mlp_pp_sd"] or 0.0) for p in pts if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None]
-        y_rk = [p["delta_ranking_pp_mean"] for p in pts if p and p["delta_ranking_pp_mean"] is not None]
-        e_rk = [(p["delta_ranking_pp_sd"] or 0.0) for p in pts if p and p["delta_ranking_pp_mean"] is not None]
-        if vx:
-            ax.errorbar(vx, y_rf, yerr=e_rf, marker="o", capsize=3, label="Delta_RF (vs Full MLP)")
-            ax.errorbar(vx, y_rk, yerr=e_rk, marker="^", capsize=3, label="Delta_Ranking (vs Random)")
+        vx_rf = [int(round(q * 100)) for q, p in zip(ratios, pts) if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None]
+        y_rf = [float(p["delta_rf_vs_full_mlp_pp_mean"]) for p in pts if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None]
+        if vx_rf:
+            ax.plot(vx_rf, y_rf, marker="o", color="C0", label="Delta_RF (vs Full MLP)")
+            err_rf = [
+                (int(round(q * 100)), float(p["delta_rf_vs_full_mlp_pp_mean"]), float(p["delta_rf_vs_full_mlp_pp_sd"]))
+                for q, p in zip(ratios, pts)
+                if p and p["delta_rf_vs_full_mlp_pp_mean"] is not None and p["delta_rf_vs_full_mlp_pp_sd"] is not None
+            ]
+            if err_rf:
+                ex, ey, ee = zip(*err_rf)
+                ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor="C0", capsize=3)
+        vx_rk = [int(round(q * 100)) for q, p in zip(ratios, pts) if p and p["delta_ranking_pp_mean"] is not None]
+        y_rk = [float(p["delta_ranking_pp_mean"]) for p in pts if p and p["delta_ranking_pp_mean"] is not None]
+        if vx_rk:
+            ax.plot(vx_rk, y_rk, marker="^", color="C1", label="Delta_Ranking (vs Random)")
+            err_rk = [
+                (int(round(q * 100)), float(p["delta_ranking_pp_mean"]), float(p["delta_ranking_pp_sd"]))
+                for q, p in zip(ratios, pts)
+                if p and p["delta_ranking_pp_mean"] is not None and p["delta_ranking_pp_sd"] is not None
+            ]
+            if err_rk:
+                ex, ey, ee = zip(*err_rk)
+                ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor="C1", capsize=3)
         ax.axhline(0.0, linestyle=":", color="black", linewidth=1.0)
         ax.set_title(f"{ds} Paired Deltas (pp)")
         ax.set_xlabel("Feature Budget q (%)")
@@ -2256,13 +2280,21 @@ def _plot_e4_figures(
         axes3 = [axes3]
     d_lookup = {(r["dataset"], float(r["budget_ratio"]), r["model"]): r for r in diag_rows}
     for ax, ds in zip(axes3, datasets):
-        for model, label, marker in (("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s")):
+        for m_idx, (model, label, marker) in enumerate((("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s"))):
+            color = f"C{m_idx}"
             pts = [d_lookup.get((ds, q, model)) for q in ratios]
             vx = [int(round(q * 100)) for q, p in zip(ratios, pts) if p and p["retention_mean"] is not None]
-            vy = [p["retention_mean"] for p in pts if p and p["retention_mean"] is not None]
-            ve = [(p["retention_sd"] or 0.0) for p in pts if p and p["retention_mean"] is not None]
+            vy = [float(p["retention_mean"]) for p in pts if p and p["retention_mean"] is not None]
             if vx:
-                ax.errorbar(vx, vy, yerr=ve, marker=marker, capsize=3, label=label)
+                ax.plot(vx, vy, marker=marker, color=color, label=label)
+                err_pts = [
+                    (int(round(q * 100)), float(p["retention_mean"]), float(p["retention_sd"]))
+                    for q, p in zip(ratios, pts)
+                    if p and p["retention_mean"] is not None and p["retention_sd"] is not None
+                ]
+                if err_pts:
+                    ex, ey, ee = zip(*err_pts)
+                    ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=color, capsize=3)
         ax.plot(xs, [r for r in ratios], linestyle="--", color="gray", label="Expected Random Ret.")
         ax.set_title(f"{ds} Selector Diagnostics")
         ax.set_xlabel("Feature Budget q (%)")

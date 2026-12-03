@@ -29,6 +29,7 @@ MODEL_LABELS: dict[str, str] = {
 }
 NOISE_ORDER: tuple[str, ...] = ("N0", "N25", "N50", "N100")
 NOISE_PCT: dict[str, float] = {"N0": 0.0, "N25": 25.0, "N50": 50.0, "N100": 100.0}
+NON_BLOCKING_ISSUE_TYPES: frozenset[str] = frozenset({"non_final_excluded", "failed_or_incomplete_excluded"})
 
 
 def _to_float_or_none(val: Any) -> float | None:
@@ -330,8 +331,24 @@ def analyze_final_results(
                             rel_drops.append(rd)
                 acc_agg = aggregate_mean_sd(matched_accs)
                 f1_agg = aggregate_mean_sd(matched_f1s)
-                ad_agg = aggregate_mean_sd(abs_drops) if cond != "N0" else {"mean": 0.0, "sd": 0.0 if acc_agg["n"] >= 2 else None, "n": acc_agg["n"]}
-                rd_agg = aggregate_mean_sd(rel_drops) if cond != "N0" else {"mean": 0.0, "sd": 0.0 if acc_agg["n"] >= 2 else None, "n": acc_agg["n"]}
+                ad_agg = (
+                    aggregate_mean_sd(abs_drops)
+                    if cond != "N0"
+                    else {
+                        "mean": 0.0 if acc_agg["n"] >= 1 else None,
+                        "sd": 0.0 if acc_agg["n"] >= 2 else None,
+                        "n": acc_agg["n"],
+                    }
+                )
+                rd_agg = (
+                    aggregate_mean_sd(rel_drops)
+                    if cond != "N0"
+                    else {
+                        "mean": 0.0 if acc_agg["n"] >= 1 else None,
+                        "sd": 0.0 if acc_agg["n"] >= 2 else None,
+                        "n": acc_agg["n"],
+                    }
+                )
                 summary_e2.append({
                     "dataset": ds,
                     "condition": cond,
@@ -482,16 +499,65 @@ def analyze_final_results(
         issues,
     )
 
-    _plot_figure1_e1(summary_e1, datasets, figures_dir / "fig1_e1_clean_comparison.png", n_expected_repeats)
-    _plot_figure2_e2(summary_e2, datasets, figures_dir / "fig2_e2_noise_robustness.png", n_expected_repeats)
-    _plot_figure3_diagnostics(diag_runtime_rows, datasets, figures_dir / "fig3_selector_diagnostics.png")
+    expected_unique_cells = enumerate_unique_cells(datasets, repeat_seeds)
+    expected_alias_specs = enumerate_expected_aliases(datasets, repeat_seeds)
+    n_expected_unique = len(expected_unique_cells)
+    n_expected_aliases = len(expected_alias_specs)
+    n_expected_logical = n_expected_unique + n_expected_aliases
+    blocking_issues = [iss for iss in issues if iss.get("issue_type") not in NON_BLOCKING_ISSUE_TYPES]
+    e1_complete = bool(summary_e1) and all(
+        int(r["n_valid"]) == int(r["n_expected"]) and r["test_accuracy_mean"] is not None
+        for r in summary_e1
+    )
+    e2_complete = bool(summary_e2) and all(
+        int(r["n_valid"]) == int(r["n_expected"]) and r["test_accuracy_mean"] is not None
+        for r in summary_e2
+    )
+    is_complete = (
+        n_expected_unique > 0
+        and len(unique_records) == n_expected_unique
+        and len(logical_rows) == n_expected_logical
+        and len(blocking_issues) == 0
+        and e1_complete
+        and e2_complete
+    )
+    audit_status = "FULL_MATRIX_PASS" if is_complete else "INCOMPLETE_OR_CONFLICTED_MATRIX"
+
+    _plot_figure1_e1(
+        summary_e1,
+        datasets,
+        figures_dir / "fig1_e1_clean_comparison.png",
+        n_expected_repeats,
+        is_complete=is_complete,
+    )
+    _plot_figure2_e2(
+        summary_e2,
+        datasets,
+        figures_dir / "fig2_e2_noise_robustness.png",
+        n_expected_repeats,
+        is_complete=is_complete,
+    )
+    _plot_figure3_diagnostics(
+        diag_runtime_rows,
+        datasets,
+        figures_dir / "fig3_selector_diagnostics.png",
+        n_expected=n_expected_repeats,
+        is_complete=is_complete,
+    )
 
     total_compute_s = sum(float(r["total_fit_time"]) for r in logical_rows if not r["is_alias"])
     return {
+        "audit_status": audit_status,
+        "is_complete": is_complete,
         "n_unique_records": len(unique_records),
+        "n_expected_unique": n_expected_unique,
         "n_logical_rows": len(logical_rows),
+        "n_expected_logical": n_expected_logical,
         "n_alias_rows": sum(1 for r in logical_rows if r["is_alias"]),
+        "n_expected_aliases": n_expected_aliases,
         "n_issues": len(issues),
+        "n_blocking_issues": len(blocking_issues),
+        "n_non_blocking_issues": len(issues) - len(blocking_issues),
         "total_compute_seconds_excl_aliases": total_compute_s,
         "summary_dir": str(summary_dir),
         "figures_dir": str(figures_dir),
@@ -503,24 +569,84 @@ def _plot_figure1_e1(
     datasets: list[str],
     out_path: Path,
     n_expected: int,
+    is_complete: bool = True,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, ax = plt.subplots(figsize=(max(6.5, 2.8 * len(datasets)), 4.5))
+    fig, ax = plt.subplots(figsize=(max(6.5, 2.8 * len(datasets)), 4.6))
     x = np.arange(len(datasets))
     width = 0.19
     lookup = {(r["dataset"], r["model"]): r for r in summary_e1}
 
     for idx, model in enumerate(MODEL_ORDER):
-        means = [lookup[(ds, model)]["test_accuracy_mean"] or 0.0 for ds in datasets]
-        sds = [lookup[(ds, model)]["test_accuracy_sd"] or 0.0 for ds in datasets]
+        color = f"C{idx}"
         offset = (idx - 1.5) * width
-        ax.bar(x + offset, means, width, yerr=sds, capsize=3, label=MODEL_LABELS[model])
+        labeled = False
+        for d_idx, ds in enumerate(datasets):
+            row = lookup[(ds, model)]
+            mean_val = row["test_accuracy_mean"]
+            sd_val = row["test_accuracy_sd"]
+            n_valid = int(row["n_valid"])
+            n_exp = int(row["n_expected"])
+            xpos = float(x[d_idx] + offset)
+
+            if mean_val is None:
+                ax.text(
+                    xpos,
+                    0.03,
+                    f"NA\n(0/{n_exp})",
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.5,
+                    color="#b00020",
+                    fontweight="bold",
+                )
+                continue
+
+            mean_f = float(mean_val)
+            ax.bar(
+                xpos,
+                mean_f,
+                width,
+                color=color,
+                label=MODEL_LABELS[model] if not labeled else None,
+            )
+            labeled = True
+            if sd_val is not None:
+                sd_f = float(sd_val)
+                ax.errorbar([xpos], [mean_f], yerr=[sd_f], fmt="none", ecolor="black", capsize=3)
+                if n_valid < n_exp:
+                    ax.text(
+                        xpos,
+                        min(1.01, mean_f + sd_f + 0.02),
+                        f"{n_valid}/{n_exp}",
+                        ha="center",
+                        va="bottom",
+                        fontsize=6.5,
+                        color="#8a5a00",
+                    )
+            else:
+                ax.text(
+                    xpos,
+                    min(0.98, mean_f + 0.02),
+                    f"{n_valid}/{n_exp}\nSD=NA",
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.5,
+                    color="#8a5a00",
+                )
+
+        if not labeled:
+            ax.bar([], [], width, color=color, label=MODEL_LABELS[model])
 
     ax.set_xticks(x)
     ax.set_xticklabels(datasets)
     ax.set_ylabel("Test Accuracy (0-1)")
-    ax.set_ylim(0.0, 1.05)
-    ax.set_title(f"E1 Clean Feature Selection (k=ceil(0.7*d0) for RF/Random, max n={n_expected} repeats)")
+    ax.set_ylim(0.0, 1.08)
+    base_title = f"E1 Clean Feature Selection (k=ceil(0.7*d0) for RF/Random, max n={n_expected} repeats)"
+    if is_complete:
+        ax.set_title(base_title)
+    else:
+        ax.set_title(f"INCOMPLETE MATRIX — DIAGNOSTIC ONLY | {base_title}", color="#b00020", fontsize=9.5)
     ax.legend(loc="lower right", fontsize=8)
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -533,29 +659,78 @@ def _plot_figure2_e2(
     datasets: list[str],
     out_path: Path,
     n_expected: int,
+    is_complete: bool = True,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, len(datasets), figsize=(4.5 * len(datasets), 4.2), sharey=True)
+    fig, axes = plt.subplots(1, len(datasets), figsize=(max(8.2, 4.5 * len(datasets)), 4.3), sharey=True)
     if len(datasets) == 1:
         axes = [axes]
     lookup = {(r["dataset"], r["condition"], r["model"]): r for r in summary_e2}
     xs = [NOISE_PCT[c] for c in NOISE_ORDER]
 
     for ax, ds in zip(axes, datasets):
-        for model in MODEL_ORDER:
-            ys = [lookup[(ds, c, model)]["test_accuracy_mean"] for c in NOISE_ORDER]
-            es = [lookup[(ds, c, model)]["test_accuracy_sd"] or 0.0 for c in NOISE_ORDER]
-            valid_pts = [(x_v, y_v, e_v) for x_v, y_v, e_v in zip(xs, ys, es) if y_v is not None]
-            if valid_pts:
-                vx, vy, ve = zip(*valid_pts)
-                ax.errorbar(vx, vy, yerr=ve, marker="o", capsize=3, label=MODEL_LABELS[model])
-        ax.set_title(f"{ds} (E2, k=d0, n<={n_expected})")
+        missing_conds: list[str] = []
+        partial_notes: list[str] = []
+        for m_idx, model in enumerate(MODEL_ORDER):
+            color = f"C{m_idx}"
+            rows = [lookup[(ds, c, model)] for c in NOISE_ORDER]
+            ys_plot = [float(r["test_accuracy_mean"]) if r["test_accuracy_mean"] is not None else np.nan for r in rows]
+            if any(r["test_accuracy_mean"] is not None for r in rows):
+                ax.plot(xs, ys_plot, marker="o", color=color, label=MODEL_LABELS[model])
+            else:
+                ax.plot([], [], marker="o", color=color, label=MODEL_LABELS[model])
+
+            err_pts = [
+                (xv, float(r["test_accuracy_mean"]), float(r["test_accuracy_sd"]))
+                for xv, r in zip(xs, rows)
+                if r["test_accuracy_mean"] is not None and r["test_accuracy_sd"] is not None
+            ]
+            if err_pts:
+                ex, ey, ee = zip(*err_pts)
+                ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=color, capsize=3)
+
+            for xv, c, r in zip(xs, NOISE_ORDER, rows):
+                n_val = int(r["n_valid"])
+                n_exp = int(r["n_expected"])
+                if r["test_accuracy_mean"] is None:
+                    missing_conds.append(f"{c}:{model}(0/{n_exp})")
+                elif r["test_accuracy_sd"] is None or n_val < n_exp:
+                    note = f"{n_val}/{n_exp}" if r["test_accuracy_sd"] is not None else f"{n_val}/{n_exp},SD=NA"
+                    partial_notes.append(f"{c}:{model}({note})")
+                    ax.annotate(
+                        note,
+                        (xv, float(r["test_accuracy_mean"])),
+                        textcoords="offset points",
+                        xytext=(0, 5),
+                        ha="center",
+                        fontsize=6,
+                        color="#8a5a00",
+                    )
+
+        ds_title = f"{ds} (E2, k=d0, n<={n_expected})"
+        if missing_conds or partial_notes:
+            ds_title += " [INCOMPLETE]"
+            if missing_conds:
+                ax.text(
+                    0.02,
+                    0.03,
+                    f"NA: {len(missing_conds)} cell(s) missing",
+                    transform=ax.transAxes,
+                    fontsize=7,
+                    color="#b00020",
+                    fontweight="bold",
+                )
+        ax.set_title(ds_title)
         ax.set_xlabel("Nominal Noise Added (% of d0)")
         ax.set_xticks(xs)
         ax.grid(True, alpha=0.3)
     axes[0].set_ylabel("Test Accuracy (0-1)")
     axes[-1].legend(loc="lower left", fontsize=8)
-    fig.suptitle("E2 Noise Robustness Curves (mean ± sample SD; N0 MLP/RF/Random share identity baseline)", fontsize=10)
+    base_sup = "E2 Noise Robustness Curves (mean ± sample SD; N0 MLP/RF/Random share identity baseline)"
+    if is_complete:
+        fig.suptitle(base_sup, fontsize=10)
+    else:
+        fig.suptitle(f"INCOMPLETE MATRIX — DIAGNOSTIC ONLY | {base_sup}", color="#b00020", fontsize=10)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
@@ -565,31 +740,69 @@ def _plot_figure3_diagnostics(
     diag_rows: list[dict[str, Any]],
     datasets: list[str],
     out_path: Path,
+    n_expected: int | None = None,
+    is_complete: bool = True,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, len(datasets), figsize=(4.5 * len(datasets), 4.2), sharey=True)
+    fig, axes = plt.subplots(1, len(datasets), figsize=(max(8.2, 4.5 * len(datasets)), 4.3), sharey=True)
     if len(datasets) == 1:
         axes = [axes]
 
     noisy_conds = ("N25", "N50", "N100")
     xs = [NOISE_PCT[c] for c in noisy_conds]
     for ax, ds in zip(axes, datasets):
-        for model, label, marker in (("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s")):
+        missing_diag = 0
+        for m_idx, (model, label, marker) in enumerate((("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s"))):
+            color = f"C{m_idx}"
             pts = [
                 next((r for r in diag_rows if r["experiment"] == "E2" and r["dataset"] == ds and r["condition"] == c and r["model"] == model), None)
                 for c in noisy_conds
             ]
-            if any(p is not None for p in pts):
-                ys = [p["retention_mean"] if p else np.nan for p in pts]
-                es = [(p["retention_sd"] or 0.0) if p else 0.0 for p in pts]
-                ax.errorbar(xs, ys, yerr=es, marker=marker, capsize=3, label=label)
+            ys_plot = [
+                float(p["retention_mean"]) if (p is not None and p["retention_mean"] is not None) else np.nan
+                for p in pts
+            ]
+            if any(not math.isnan(v) for v in ys_plot):
+                ax.plot(xs, ys_plot, marker=marker, color=color, label=label)
+            else:
+                ax.plot([], [], marker=marker, color=color, label=label)
+
+            err_pts = [
+                (xv, float(p["retention_mean"]), float(p["retention_sd"]))
+                for xv, p in zip(xs, pts)
+                if p is not None and p["retention_mean"] is not None and p["retention_sd"] is not None
+            ]
+            if err_pts:
+                ex, ey, ee = zip(*err_pts)
+                ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=color, capsize=3)
+
+            for xv, p in zip(xs, pts):
+                if p is None or p["retention_mean"] is None:
+                    missing_diag += 1
+                elif p["retention_sd"] is None or (n_expected is not None and int(p["n_unique_fits"]) < n_expected):
+                    note = f"{p['n_unique_fits']}/{n_expected}" if n_expected is not None else f"n={p['n_unique_fits']}"
+                    if p["retention_sd"] is None:
+                        note += ",SD=NA"
+                    ax.annotate(
+                        note,
+                        (xv, float(p["retention_mean"])),
+                        textcoords="offset points",
+                        xytext=(0, 5),
+                        ha="center",
+                        fontsize=6,
+                        color="#8a5a00",
+                    )
         exp_pts = [
             next((r for r in diag_rows if r["experiment"] == "E2" and r["dataset"] == ds and r["condition"] == c and r["model"] == "random_selection"), None)
             for c in noisy_conds
         ]
         if all(p is not None for p in exp_pts):
             ax.plot(xs, [p["expected_random_retention"] for p in exp_pts], linestyle="--", color="gray", label="Expected Random")
-        ax.set_title(f"{ds} (E2, k=d0)")
+        ds_title = f"{ds} (E2, k=d0)"
+        if missing_diag > 0:
+            ds_title += " [INCOMPLETE]"
+            ax.text(0.02, 0.03, f"NA: {missing_diag} point(s) missing", transform=ax.transAxes, fontsize=7, color="#b00020", fontweight="bold")
+        ax.set_title(ds_title)
         ax.set_xlabel("Nominal Noise Added (% of d0)")
         ax.set_xticks(xs)
         ax.set_ylim(0.0, 1.05)
@@ -599,7 +812,11 @@ def _plot_figure3_diagnostics(
     handles, _ = axes[-1].get_legend_handles_labels()
     if handles:
         axes[-1].legend(loc="lower left", fontsize=8)
-    fig.suptitle("E2 Selector Diagnostics (Original Feature Retention vs Expected Random)", fontsize=10)
+    base_sup = "E2 Selector Diagnostics (Original Feature Retention vs Expected Random)"
+    if is_complete:
+        fig.suptitle(base_sup, fontsize=10)
+    else:
+        fig.suptitle(f"INCOMPLETE MATRIX — DIAGNOSTIC ONLY | {base_sup}", color="#b00020", fontsize=10)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
@@ -639,6 +856,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--raw-dir", default="results/raw", help="Directory containing final raw CSV and sidecar JSONs.")
     parser.add_argument("--out-dir", default="results", help="Output root for summary/ and figures/.")
     parser.add_argument("--pilot-summary", default=None, help="Optional isolated VALIDATION-ONLY pilot summary CSV.")
+    parser.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="Return exit code 0 even when final matrix is incomplete or conflicted (diagnostic partial workflows).",
+    )
     return parser
 
 
@@ -653,7 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("Final analysis requires --freeze-manifest <path> (or use --pilot-summary for isolated pilot plot).")
     summary = analyze_final_results(Path(args.freeze_manifest), Path(args.raw_dir), Path(args.out_dir))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if (summary["is_complete"] or args.allow_incomplete) else 1
 
 
 if __name__ == "__main__":

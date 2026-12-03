@@ -547,9 +547,23 @@ def _plot_block_a_figures(
     width = 0.19
     l1 = {(r["dataset"], r["model"]): r for r in summary_e1}
     for idx, model in enumerate(MODEL_ORDER):
-        means = [l1[(ds, model)]["test_accuracy_mean"] or 0.0 for ds in datasets]
-        sds = [l1[(ds, model)]["test_accuracy_sd"] or 0.0 for ds in datasets]
-        ax1.bar(x1 + (idx - 1.5) * width, means, width, yerr=sds, capsize=3, label=MODEL_LABELS[model])
+        color = f"C{idx}"
+        labeled = False
+        for d_idx, ds in enumerate(datasets):
+            row = l1[(ds, model)]
+            m_val = row["test_accuracy_mean"]
+            sd_val = row["test_accuracy_sd"]
+            xpos = float(x1[d_idx] + (idx - 1.5) * width)
+            if m_val is None:
+                ax1.text(xpos, 0.03, "NA", ha="center", va="bottom", fontsize=7, color="#b00020")
+                continue
+            m_f = float(m_val)
+            ax1.bar(xpos, m_f, width, color=color, label=MODEL_LABELS[model] if not labeled else None)
+            labeled = True
+            if sd_val is not None:
+                ax1.errorbar([xpos], [m_f], yerr=[float(sd_val)], fmt="none", ecolor="black", capsize=3)
+        if not labeled:
+            ax1.bar([], [], width, color=color, label=MODEL_LABELS[model])
     ax1.set_xticks(x1)
     ax1.set_xticklabels(datasets)
     ax1.set_ylabel("Test Accuracy (0-1)")
@@ -567,13 +581,22 @@ def _plot_block_a_figures(
     l2 = {(r["dataset"], r["condition"], r["model"]): r for r in summary_e2}
     xs2 = [NOISE_PCT[c] for c in NOISE_ORDER]
     for ax, ds in zip(axes2, datasets):
-        for model in MODEL_ORDER:
-            ys = [l2[(ds, c, model)]["test_accuracy_mean"] for c in NOISE_ORDER]
-            es = [l2[(ds, c, model)]["test_accuracy_sd"] or 0.0 for c in NOISE_ORDER]
-            pts = [(xv, yv, ev) for xv, yv, ev in zip(xs2, ys, es) if yv is not None]
-            if pts:
-                vx, vy, ve = zip(*pts)
-                ax.errorbar(vx, vy, yerr=ve, marker="o", capsize=3, label=MODEL_LABELS[model])
+        for m_idx, model in enumerate(MODEL_ORDER):
+            color = f"C{m_idx}"
+            rows = [l2[(ds, c, model)] for c in NOISE_ORDER]
+            ys = [float(r["test_accuracy_mean"]) if r["test_accuracy_mean"] is not None else np.nan for r in rows]
+            if any(r["test_accuracy_mean"] is not None for r in rows):
+                ax.plot(xs2, ys, marker="o", color=color, label=MODEL_LABELS[model])
+            else:
+                ax.plot([], [], marker="o", color=color, label=MODEL_LABELS[model])
+            err_pts = [
+                (xv, float(r["test_accuracy_mean"]), float(r["test_accuracy_sd"]))
+                for xv, r in zip(xs2, rows)
+                if r["test_accuracy_mean"] is not None and r["test_accuracy_sd"] is not None
+            ]
+            if err_pts:
+                vx, vy, ve = zip(*err_pts)
+                ax.errorbar(vx, vy, yerr=ve, fmt="none", ecolor=color, capsize=3)
         ax.set_title(f"{ds} (Block A E2, k=d0)")
         ax.set_xlabel("Nominal Noise Added (% of d0)")
         ax.set_xticks(xs2)
@@ -590,15 +613,23 @@ def _plot_block_a_figures(
     noisy_conds = ("N25", "N50", "N100")
     xs3 = [NOISE_PCT[c] for c in noisy_conds]
     for ax, ds in zip(axes3, datasets):
-        for model, label, marker in (("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s")):
+        for m_idx, (model, label, marker) in enumerate((("rf_filter", "RF Retention", "o"), ("random_selection", "Random Retention", "s"))):
+            color = f"C{m_idx}"
             pts = [
                 next((r for r in diag_rows if r["experiment"] == "E2" and r["dataset"] == ds and r["condition"] == c and r["model"] == model), None)
                 for c in noisy_conds
             ]
-            if any(p is not None for p in pts):
-                ys = [p["retention_mean"] if p else np.nan for p in pts]
-                es = [(p["retention_sd"] or 0.0) if p else 0.0 for p in pts]
-                ax.errorbar(xs3, ys, yerr=es, marker=marker, capsize=3, label=label)
+            if any(p is not None and p["retention_mean"] is not None for p in pts):
+                ys = [float(p["retention_mean"]) if (p and p["retention_mean"] is not None) else np.nan for p in pts]
+                ax.plot(xs3, ys, marker=marker, color=color, label=label)
+                err_pts = [
+                    (xv, float(p["retention_mean"]), float(p["retention_sd"]))
+                    for xv, p in zip(xs3, pts)
+                    if p is not None and p["retention_mean"] is not None and p["retention_sd"] is not None
+                ]
+                if err_pts:
+                    ex, ey, ee = zip(*err_pts)
+                    ax.errorbar(ex, ey, yerr=ee, fmt="none", ecolor=color, capsize=3)
         ax.set_title(f"{ds} (Block A Selector Diagnostics)")
         ax.set_xlabel("Nominal Noise Added (% of d0)")
         ax.set_xticks(xs3)
