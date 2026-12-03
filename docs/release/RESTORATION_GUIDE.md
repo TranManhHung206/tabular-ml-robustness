@@ -1,10 +1,10 @@
 # Release Asset Restoration & Offline Verification Guide
 
-Hướng dẫn khôi phục và kiểm chứng độc lập toàn bộ kết quả thực nghiệm (Core + Extended Study `Block A` / `E4` / `E3` + `X5 Rev1` Integrated Analysis) từ bộ **6 Proposed Release Archives** trên một clean clone mới, hoàn toàn offline (không huấn luyện lại, không sinh dự đoán test mới, không tải lại dữ liệu OpenML).
+Hướng dẫn khôi phục và kiểm chứng độc lập toàn bộ kết quả thực nghiệm (Core + Extended Study `Block A` / `E4` / `E3` + `X5 Rev1` Integrated Analysis) từ bộ **6 Release Archives** trên một clean clone mới, hoàn toàn offline (không huấn luyện lại, không sinh dự đoán test mới, không tải lại dữ liệu OpenML).
 
 ---
 
-## 1. Proposed Release Archives & SHA-256 Checksums
+## 1. Release Archives & SHA-256 Checksums
 
 Danh sách checksum chuẩn nằm tại [`docs/release/SHA256SUMS.txt`](SHA256SUMS.txt). **Cả 5 gói block/integrated gốc cộng thêm gói bổ sung `CS114_ML_Core_Pilot_Supplement_v1.1.zip`** đều cần thiết để tái tạo đầy đủ 100% Core + Integrated offline analysis (bao gồm cả `6/6` Core CSVs và `21/21` Integrated CSVs khớp hoàn toàn `non_final_pilot / core_pilot = 6 fits, 41.89842s`):
 
@@ -24,13 +24,11 @@ Danh sách checksum chuẩn nằm tại [`docs/release/SHA256SUMS.txt`](SHA256SU
 ## 2. Clean Repository Checkout & Private Access Notes
 
 - **Private Repository Access:** Khi repository đang ở chế độ private (`TranManhHung206/tabular-ml-robustness`), cần cấu hình xác thực Git (SSH key hoặc GitHub Personal Access Token có quyền đọc `repo`).
-- **Checkout Exact Release Tag (hoặc Branch/Commit trước phát hành):**
+- **Checkout Exact Release Tag (`v2.0.0`):**
   ```bash
   git clone https://github.com/TranManhHung206/tabular-ml-robustness.git
   cd tabular-ml-robustness
-  # Sau khi tag v2.0.0 được Technical Lead phát hành:
   git checkout v2.0.0
-  # (Nếu kiểm chứng trước khi gắn tag v2.0.0, sử dụng nhánh/commit tương ứng trên main)
   ```
 - **LF Line Endings Preserved Automatically:** File [`.gitattributes`](../../.gitattributes) tại thư mục gốc đặt rule `/configs/*.yaml text eol=lf` và `/DECISIONS.md text eol=lf`, bảo toàn nguyên vẹn định dạng LF (`4,008` bytes cho `configs/extension_e3.yaml`) ngay cả trên Windows với `core.autocrlf=true` — **không** cần workaround `core.autocrlf=false`.
 

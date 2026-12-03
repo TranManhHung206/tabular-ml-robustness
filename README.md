@@ -58,7 +58,7 @@ ML_experiment/
 ├── analyze_results.py               # Core post-final validator, completeness gate (F2) & Figures 1-3
 ├── run_extension.py                 # Extension CLI entrypoint (preflight, tune, pilot, benchmark, freeze, final)
 ├── analyze_extension.py             # Block A/E3/E4 & offline `--block integrated` analyzer
-├── CHANGELOG.md                     # Release candidate history (Core + Extended + X6 hardening)
+├── CHANGELOG.md                     # Release history (Core v1.0.0-core + v2.0.0 Integrated + X6)
 ├── DECISIONS.md                     # Immutable Core decisions log (v1.0.0-core)
 └── requirements.txt                 # Pinned Python 3.12.9 CPU dependencies
 ```
@@ -99,7 +99,7 @@ python -m pip check
 > [!IMPORTANT]
 > **Gitignored Artifacts Warning:** `results/` and `data/cache/` are intentionally gitignored. A fresh `git clone` contains **source code, configs, tests, and documentation only** — it does **not** automatically populate historical raw runs, split manifests, or cached OpenML datasets.
 >
-> To **verify or reproduce offline analyses** from archived bundles on a fresh clone, obtain all **6 proposed release archives** (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`, and `CS114_ML_Core_Pilot_Supplement_v1.1.zip`), verify checksums against [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), and safely extract the `results/` subtree following [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md). Root [`.gitattributes`](.gitattributes) automatically preserves LF line endings for `/configs/*.yaml` and `/DECISIONS.md` even on Windows (`core.autocrlf=true`).
+> To **verify or reproduce offline analyses** from archived bundles on a fresh clone, obtain all **6 release archives** (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`, and `CS114_ML_Core_Pilot_Supplement_v1.1.zip`), verify checksums against [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), and safely extract the `results/` subtree following [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md). Root [`.gitattributes`](.gitattributes) automatically preserves LF line endings for `/configs/*.yaml` and `/DECISIONS.md` even on Windows (`core.autocrlf=true`).
 
 ### A. Offline Verification Commands (No Training / No OpenML Downloads)
 

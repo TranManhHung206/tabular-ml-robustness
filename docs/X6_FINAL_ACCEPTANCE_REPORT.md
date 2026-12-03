@@ -3,8 +3,8 @@
 **Đề tài chính thức:** *Improving Neural Network Robustness to Irrelevant Features in Tabular Data through Feature Selection*  
 **Milestone:** `X6 — Core Regression Hardening, Final Acceptance & Release Preparation`  
 **Ngày lập báo cáo:** `2026-12-03`  
-**Branch hiện tại:** `research/extended-study`  
-**Trạng thái cuối cùng:** **`READY_FOR_TECHNICAL_LEAD_MERGE_REVIEW`** *(Chưa tự merge, chưa tạo PR, chưa gắn tag `v2.0.0`, chưa publish GitHub Release)*
+**Branch hiện tại:** `main` (merge commit `2be060a47626118ae6d983f6683bdc0c02a79529`; `research/extended-study` giữ nguyên tại `d448c035486980ad7deb945d87984af628911e4a`)  
+**Trạng thái cuối cùng:** **`ACCEPTED_AND_AUTHORIZED_FOR_V2_0_0_RELEASE`** *(PR #1 đã merge và post-merge verified; Technical Lead đã cấp quyền gắn tag `v2.0.0` và phát hành GitHub Release — việc xác nhận publish hoàn tất dựa trên phản hồi trực tiếp từ GitHub)*
 
 ---
 
@@ -29,8 +29,8 @@
 - Theo chỉ dẫn khoa học, X6 **không** retrain, **không** retune, **không** tạo test predictions mới và **không** thay đổi bất kỳ kết quả hay provenance lịch sử nào.
 
 ### 4. Khuyến nghị Release Readiness
-- Toàn bộ acceptance gates nội bộ đều **PASS**.
-- Trạng thái: **`READY_FOR_TECHNICAL_LEAD_MERGE_REVIEW`**, sẵn sàng cho Technical Lead review, cấp quyền mở PR `research/extended-study` → `main` (`merge commit`), thực hiện post-merge verification và phê duyệt gắn tag `v2.0.0` / GitHub Release.
+- Toàn bộ acceptance gates nội bộ, clean-clone 6-archive restoration smoke test và post-merge verification trên `main` (`2be060a47626118ae6d983f6683bdc0c02a79529`) đều **PASS**.
+- Trạng thái: **`ACCEPTED_AND_AUTHORIZED_FOR_V2_0_0_RELEASE`** — Technical Lead đã nghiệm thu toàn bộ nghiên cứu, X6 remediation, packaging follow-up, merge commit PR #1 (`2be060a4`), và cấp quyền chính thức gắn annotated tag `v2.0.0` + phát hành GitHub Release (chờ xác nhận publish từ GitHub API).
 
 ---
 
@@ -104,6 +104,7 @@
 | **X6.5-ZIP** | Inspect 6 approved ZIPs (dependencies, hashes, secret/path scan) | `PASS` | Python script `verify_x6_5.py` kiểm tra entries, `sha256` & regex secrets/paths | `0` | `6/6` ZIPs khớp SHA-256; `X5_Rev1.zip` sạch (`0` secret/local-path hits); xác nhận phụ thuộc 4 block ZIPs cho raw artifacts |
 | **X6.5-INV** | Post-remediation `7/7` SHA-256 inventories | `PASS` | Python script `verify_x6_5.py` gọi 7 inventory verifiers | `0` | `7/7 PASS`, `modified=[]`, `missing=[]`, `external_backup_ok=true`; Core cfg/DECISIONS khớp `13870772` & ext cfgs khớp frozen commits (`b8acb26e`/`ef9aa47b`/`ba30588c`) |
 | **X6.8-RESTORE** | Six-Archive Release Restoration Smoke Test (isolated clean clone `core.autocrlf=true`) | `PASS` | `git clone -c core.autocrlf=true ...` + safe `results/` extract từ 6 ZIP + `analyze_results.py` + `analyze_extension.py --block integrated` | `0` | `.gitattributes` giữ LF cho `/configs/*.yaml` & `/DECISIONS.md` dưới `core.autocrlf=true` (Git blobs bất biến); `6/6` ZIP SHA-256 match (`CS114_ML_Core_Pilot_Supplement_v1.1.zip` = `4d65b305...`); Core `FULL_MATRIX_PASS` (`6/6` CSVs `0.0` diff); Integrated `FULL_INTEGRATED_PASS` (`X5-C1=PASS`, `X5-C2=PASS`, `21/21` CSVs `0.0` diff, `core_pilot = 6 fits, 41.89842s`) |
+| **X6.9-POST-MERGE** | Post-Merge Verification on `main` (`2be060a47626118ae6d983f6683bdc0c02a79529`) | `PASS` | `pytest -q`, `4/4` dry-runs, `analyze_results.py`, `analyze_extension.py --block integrated`, `7/7` inventory checks trên `main` | `0` | `84 passed, 3 warnings`; `4/4` dry-runs pass; Core `FULL_MATRIX_PASS` (`6/6` CSVs `0.0` diff); Integrated `FULL_INTEGRATED_PASS` (`X5-C1=PASS`, `X5-C2=PASS`, `21/21` CSVs `0.0` diff); `7/7` inventories `PASS` (`external_backup_ok=true`, `modified=[]`, `missing=[]`); `v1.0.0-core` (`13870772...`) & `research/extended-study` (`d448c035...`) bất biến |
 
 ---
 
@@ -165,64 +166,51 @@
 ## F. Repository & Release Readiness
 
 ### 1. Trạng thái Git & Diff Review
-- **Branch:** `research/extended-study`
-- **Base / Core immutable checkpoint:** `main` = `13870772a8331aa8de53a7eae66f5e69f9083d40`; annotated tag `v1.0.0-core` (`4d9a6aa3615401ea15d09758765ac0fe4b3b6476` → `13870772...`), bất biến.
-- **Pre-docs & Test Hygiene Commits đã tạo trên `research/extended-study`:**
+- **Merged target branch:** `main` tại merge commit `2be060a47626118ae6d983f6683bdc0c02a79529` (`merged_at: 2026-12-03T11:14:18Z`, PR `#1`), nhận documentation-only closeout commit cho `v2.0.0` trước khi gắn tag `v2.0.0`.
+- **Preserved branches & checkpoints:** `v1.0.0-core` annotated tag (`4d9a6aa3615401ea15d09758765ac0fe4b3b6476` → Core checkpoint `13870772a8331aa8de53a7eae66f5e69f9083d40`, bất biến); nhánh `research/extended-study` giữ nguyên tại `d448c035486980ad7deb945d87984af628911e4a`.
+- **X6 & PR #1 Merge Ancestry (từ `13870772` đến `2be060a4`):**
   1. `bc356b7f29e33b1954e768988ea7dbe0e7883a96` — `fix(core): validate split manifest integrity before execution` (`src/data.py`, `src/config.py`, `src/runner.py`, `src/ext_config.py`, `src/ext_e3.py`)
   2. `df038b6a44057f942db36bbde8dad7e98ceb2418` — `fix(analysis): report incomplete results without zero imputation` (`analyze_results.py`, `analyze_extension.py`, `src/ext_analysis.py`, `src/ext_e4.py`)
   3. `84d626822925c364e041db224ebc1063e1eaeaec` — `test: cover core integrity and completeness regressions` (`tests/test_core_x6_regressions.py`, `tests/test_matrix_freeze_resume.py`)
   4. `868b2c67ee6a98d4a5d83cc5ef280e79ca85c31b` — `docs: prepare integrated study for final release review` (`docs/EXTENSION_DECISIONS.md`, `README.md`, `CHANGELOG.md`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`)
-  5. `06736271ef74134231baaa58df885a1f81e88c0e` — `test: isolate Block A CLI freeze-manifest guard test from real repo artifacts` (`tests/test_extension_a_x2b1.py`: cô lập lệnh `--generate-freeze-manifest` dùng file YAML unfrozen và `--out` trong `tmp_path` để tránh ghi đè `results/extended/a/manifests/freeze_manifest_a.json` khi chạy `pytest` trên clean Git tree; manifest lưu trữ đã được khôi phục nguyên bản `99cf3b28753e0a40e4dddcc84aff13fc0b208f817298737e151dac757c53c2eb` và kiểm chứng `7/7` inventory `PASS`)
+  5. `06736271ef74134231baaa58df885a1f81e88c0e` — `test: isolate Block A CLI freeze-manifest guard test from real repo artifacts` (`tests/test_extension_a_x2b1.py`)
   6. `60263b0982e7e761d85c70b3d4041c4a2455fbe4` — `docs: record clean-tree test isolation fix in X6 acceptance report` (`docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`)
   7. `03845113970c9e237be56861f74b48aea86221d5` — `docs(release): finalize post-merge README, restoration guide, SHA256SUMS, and smoke-test report` (`README.md`, `CHANGELOG.md`, `docs/release/*`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`)
-- **Commit follow-up đóng gói cuối trên PR #1:** `chore(release): add .gitattributes LF rules, pilot supplement manifest, and hardened restoration guide` (`.gitattributes`, `docs/release/SHA256SUMS.txt`, `docs/release/RESTORATION_GUIDE.md`, `README.md`, `CHANGELOG.md`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`).
-- **Core Diff Review (`research/extended-study` vs `13870772`):**
+  8. `d448c035486980ad7deb945d87984af628911e4a` — `chore(release): add .gitattributes LF rules, pilot supplement manifest, and hardened restoration guide` (`.gitattributes`, `docs/release/SHA256SUMS.txt`, `docs/release/RESTORATION_GUIDE.md`, `README.md`, `CHANGELOG.md`, `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/EXTENSION_DECISIONS.md`)
+  9. `2be060a47626118ae6d983f6683bdc0c02a79529` — Merge PR `#1` (`git merge --no-ff` hợp nhất `research/extended-study` tại `d448c035` với `main` tại `13870772`)
+- **Core Diff Review (`main` vs `13870772`):**
   - Không thay đổi `configs/experiment.yaml`, `DECISIONS.md`, `run_experiment.py`, `src/models.py`, `src/noise.py`, `src/feature_selection.py`, `src/preprocessing.py`, `src/metrics.py`, `src/storage.py`.
-  - Mọi thay đổi Core nằm gọn trong 4 file thuộc phạm vi F1/F2 (`src/data.py`, `src/config.py`, `src/runner.py`, `analyze_results.py`) + test suite + `README.md`.
-- **CI Status:** Chưa có workflow GitHub Actions / CI status checks cấu hình trên nhánh `research/extended-study`.
+  - Mọi thay đổi Core nằm gọn trong 4 file thuộc phạm vi F1/F2 (`src/data.py`, `src/config.py`, `src/runner.py`, `analyze_results.py`) + test suite + tài liệu phát hành.
+- **CI Status:** Repository không cấu hình workflow GitHub Actions; toàn bộ kiểm chứng dựa trên bộ test cục bộ (`84 passed`) và smoke tests đã xác nhận sau merge.
 
-### 2. Proposed Pull Request (Chưa tạo PR thật)
-- **Base branch:** `main`
-- **Head branch:** `research/extended-study`
-- **Merge strategy khuyến nghị:** **Merge commit (`git merge --no-ff`)** — **không** squash hoặc rebase, để bảo toàn nguyên vẹn toàn bộ các frozen commits (`b8acb26e`, `ef9aa47b`, `ba30588c`, `0bbac1d3`) trong lịch sử tổ tiên của `main` và giữ nguyên `v1.0.0-core` (`13870772`).
-- **Proposed PR Title:**  
-  `feat(extended-study): integrate Block A/E3/E4 study, X5 Rev1 handoff, and X6 Core F1/F2 hardening`  
-  *(Không gắn `!` breaking-change marker ở tiêu đề PR; ghi rõ trong body thay đổi hành vi CLI của `analyze_results.py` trả exit code `1` khi thiếu/xung đột ma trận, kèm `--allow-incomplete` và giữ nguyên `--pilot-summary`.)*
-- **Proposed PR Description:**
-  - **Research Scope:** Integrates Extended Study (`Block A` on `eye_movements` & `house_16H`; post-hoc `Block E4` feature-budget sensitivity; post-hoc `Block E3` sample-size sensitivity; `X5 Rev1` strictly offline integrated analysis — total `348` unique final predictors, `72` RF fits, `50` clean tuning fits, `2,459.02s` deduplicated CPU compute) alongside Core Study hardening (`v1.0.0-core` preserved intact).
-  - **Core Findings & X6 Remediation:** Fixes `F1` (`validate_split_manifest` canonical `split_id`/partition/complement/row-ID checks + TOCTOU removal across `src/data.py`, `src/config.py`, `src/runner.py`, `src/ext_config.py`, `src/ext_e3.py`) and `F2` (completeness gate `FULL_MATRIX_PASS` with exit code `1` and elimination of `or 0.0` zero-imputation in `analyze_results.py` and shared plotting helpers).
-  - **Historical Impact Assessment:** Independent verification across local + archived ZIPs confirms `0` triggering conditions in historical Core (`144/144` runs, `3/3` splits) and Extended blocks; historical results and provenance remain completely unchanged.
-  - **Verification & Preservation:** `pytest -q` (`84 passed`), `4/4` dry-runs pass, offline Core (`FULL_MATRIX_PASS`) & Integrated (`FULL_INTEGRATED_PASS`, `X5-C1`/`X5-C2` PASS) match archived CSVs with `max_abs_diff = 0.0`, and `7/7` SHA-256 inventories + `6/6` ZIPs pass with `external_backup_ok=true`.
-  - **Known Limitations & Release Notes:** Not an exact replication of Grinsztajn et al. (2022); `eye_movements` negative results preserved; 3 seeds on 1 fixed split support descriptive stats only; E3/E4 are post-hoc; `results/` and `data/cache/` are gitignored and distributed separately via release archives. Merge strategy MUST be a merge commit (no squash/rebase); keep `v1.0.0-core`, and create annotated tag `v2.0.0` only after post-merge verification.
+### 2. Pull Request #1 Status (`MERGED`)
+- **Pull Request:** `https://github.com/TranManhHung206/tabular-ml-robustness/pull/1` (`research/extended-study` → `main`), merge strategy `--no-ff`.
+- **Merge Commit:** `2be060a47626118ae6d983f6683bdc0c02a79529` (`merged_at: 2026-12-03T11:14:18Z`), bảo toàn đầy đủ ancestry của `13870772` (`v1.0.0-core`) và các frozen commits (`b8acb26e`, `ef9aa47b`, `ba30588c`, `0bbac1d3`, `d448c035`).
+- **Title & Scope:** `feat(extended-study): integrate Block A/E3/E4 study, X5 Rev1 handoff, and X6 Core F1/F2 hardening` (thay đổi CLI `analyze_results.py` trả exit code `1` khi ma trận thiếu/xung đột, hỗ trợ `--allow-incomplete` và giữ nguyên `--pilot-summary`).
 
-### 3. Proposed Release Asset Inventory (Tái sử dụng Existing Verified Archives)
+### 3. Approved Release Assets for `v2.0.0` (9 Assets Total)
 
-Kiểm tra trực tiếp `6/6` archives và `ARCHIVE_DEPENDENCIES.json` xác nhận: `CS114_ML_Extension_Integrated_Handoff_X5_Rev1.zip` (`109` entries) **không** tự chứa các thư mục `raw/` hoặc OpenML cache. Để tái tạo đầy đủ offline `analyze_extension.py --block integrated` trên một clean clone, người dùng **bắt buộc** cần trọn bộ **4 dependency block archives** (`Core`, `Block A`, `Block E4`, `Block E3`) kèm `X5 Rev1`:
+Kiểm tra trực tiếp `6/6` archives và `ARCHIVE_DEPENDENCIES.json` xác nhận: `CS114_ML_Extension_Integrated_Handoff_X5_Rev1.zip` (`109` entries) **không** tự chứa các thư mục `raw/` hoặc OpenML cache. Để tái tạo đầy đủ offline cả Core `analyze_results.py` và `analyze_extension.py --block integrated` trên một clean clone, người dùng **bắt buộc** sử dụng trọn bộ **6 archives** kèm tài liệu checksum/hướng dẫn dưới đây (**9** release assets tổng cộng):
 
-| Asset File (Existing Approved) | Vai trò / Có cần để chạy offline `--block integrated`? | Entries | Size (bytes) | Verified SHA-256 | Secret / Path Scan |
+| Asset File (Approved) | Vai trò / Có cần để chạy offline verify? | Entries | Size (bytes) | Verified SHA-256 | Secret / Path Scan |
 |---|---|---:|---:|---|---|
 | `CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip` | **Bắt buộc** (Core manifests, `144` raw CSV/meta, `selected_features`, summaries) | 449 | 1,821,150 | `b80eda48f6c0b81b6432e80e33faa577e4daf11cf6a47916949f4200729f9924` | Clean (`0` hits) |
 | `CS114_ML_Extension_BlockA_Handoff_extcfg_a_98b1bcf43bca.zip` | **Bắt buộc** (Block A manifests, `96` raw CSV/meta, `selected_features`, summaries) | 337 | 1,004,551 | `6e46adce30e661f44e4239f617a6ae53904ee76fd5cce9f624d217e722af431d` | Clean (`0` hits) |
 | `CS114_ML_Extension_E4_Handoff_extcfg_e4_997e70624a3a.zip` | **Bắt buộc** (Block E4 manifests, `36` raw CSV/meta, `selected_features`, summaries) | 141 | 440,940 | `f0135ddf46d3d4f6b1c9d2e7a3cfe8c19cf76088045aa4e97cad2895c3ebeee0` | Clean (`0` hits) |
 | `CS114_ML_Extension_E3_Handoff_extcfg_e3_6188a6387f22.zip` | **Bắt buộc** (Block E3 manifests/subsets, `72` raw CSV/meta, Batch 1 logs & 5 inventories) | 210 | 1,959,348 | `d08016aa1a876419d6d043013ebb0c6aae87c9ae6084ddac89b62f4985a50d70` | Clean (`0` hits) |
-| `CS114_ML_Extension_Integrated_Handoff_X5_Rev1.zip` | **Gói tổng hợp chính thức** (7 integrated docs, 21 tables, 6 figures, `ARCHIVE_DEPENDENCIES.json`, `SHA256SUMS_X5_Rev1.txt`) | 109 | 3,524,417 | `8b3706651c0adba293334b00341caa000a63d194abf4d28a7f9aba129d73c83b` | Clean (`0` hits) |
-| `CS114_ML_Core_Pilot_Supplement_v1.1.zip` | **Gói bổ sung (`results/pilot/` Core `v1.1`)** — 14 historical pilot files khôi phục dòng `core_pilot` (`6` fits, `41.89842s`) mà không chạm 5 ZIP gốc | 14 | 66,852 | `4d65b30583d1f658721dee2b76d01bac6d201e2e0d29101f2e3d69c92421cbd6` | Historical pilot artifacts (`14/14` matched Core `v1.1` SHA-256) |
+| `CS114_ML_Extension_Integrated_Handoff_X5_Rev1.zip` | **Bắt buộc** (`X5 Rev1`: 7 integrated docs, 21 tables, 6 figures, `ARCHIVE_DEPENDENCIES.json`, `SHA256SUMS_X5_Rev1.txt`) | 109 | 3,524,417 | `8b3706651c0adba293334b00341caa000a63d194abf4d28a7f9aba129d73c83b` | Clean (`0` hits) |
+| `CS114_ML_Core_Pilot_Supplement_v1.1.zip` | **Bắt buộc** (14 historical `results/pilot/` files từ Core `v1.1` khôi phục dòng `core_pilot = 6 fits, 41.89842s`) | 14 | 66,852 | `4d65b30583d1f658721dee2b76d01bac6d201e2e0d29101f2e3d69c92421cbd6` | Historical pilot artifacts (`14/14` matched Core `v1.1` SHA-256) |
+| `SHA256SUMS.txt` | Danh sách SHA-256 chuẩn cho 6 ZIP archives (`docs/release/SHA256SUMS.txt`) | 1 file | Tracked on `main` | Verified before extraction | Clean |
+| `RESTORATION_GUIDE.md` | Hướng dẫn clean clone, kiểm tra SHA-256, safe extract và chạy offline verification (`docs/release/RESTORATION_GUIDE.md`) | 1 file | Tracked on `main` | Verified in X6.8 smoke test | Clean |
+| `X6_FINAL_ACCEPTANCE_REPORT.md` | Báo cáo nghiệm thu X6, F1/F2, historical impact và release verification (`docs/X6_FINAL_ACCEPTANCE_REPORT.md`) | 1 file | Tracked on `main` | Verified on `main` | Clean |
 
-- **Tài liệu khuyến nghị đính kèm thêm (nếu được Technical Lead phê duyệt):**
-  - `results/extended/integrated_rev1/EXTENSION_FINAL_REPORT.md` & `RESEARCH_FINDINGS.md` (đã nằm trong `X5_Rev1.zip`, có thể đính kèm bản đọc nhanh).
-  - `docs/X6_FINAL_ACCEPTANCE_REPORT.md`, `docs/release/SHA256SUMS.txt`, `docs/release/RESTORATION_GUIDE.md` & `CHANGELOG.md` (từ repo tại merge commit `v2.0.0`).
-  - Slide thuyết trình `Rev4` (PDF, 25 slide chính + 15 phụ lục): **chưa có trong workspace repo** — chỉ đính kèm vào Release nếu Technical Lead cung cấp file PDF và phê duyệt phát hành.
-- **Lưu ý đối với `CS114_ML_Extension_Integrated_Handoff_X5.zip` (bản X5 cũ, SHA-256 `acf49f10...`):** Chỉ giữ làm historical audit archive (đã có `1` chuỗi `D:\CS114_ML` trong `ARTIFACT_INDEX.md` cũ và đã được sửa sạch trong `X5_Rev1.zip`); **không** đề xuất làm asset phát hành công khai `v2.0.0`.
+- **Lưu ý không phát hành công khai:** `CS114_ML_Extension_Integrated_Handoff_X5.zip` (bản X5 đầu, SHA-256 `acf49f10...`), `data/cache/`, secrets, local machine paths và slide thuyết trình chưa phê duyệt đều bị loại trừ khỏi release assets.
 
-### 4. Blockers & Explicit Authorizations Still Required
-- **Technical Blockers (Local):** Không có (`7/7` inventories PASS, `0` failed tests, offline equivalence PASS).
-- **Ghi chú TLS Git trên host Windows:** Schannel (`git push` mặc định) gặp `SEC_E_UNTRUSTED_ROOT (0x80090325)`, đã kiểm chứng kết nối TLS hợp lệ qua OpenSSL backend (`git -c http.sslBackend=openssl ls-remote`, **giữ nguyên xác minh chứng chỉ TLS**).
-- **Explicit Authorizations còn thiếu (`PENDING`):**
-  1. Technical Lead review `docs/X6_FINAL_ACCEPTANCE_REPORT.md` và diff nhánh `research/extended-study`.
-  2. Phê duyệt tạo PR `research/extended-study` → `main`.
-  3. Phê duyệt thực hiện **merge commit** (bảo toàn `v1.0.0-core` và frozen commit ancestry).
-  4. Phê duyệt post-merge verification và gắn annotated tag `v2.0.0` + publish GitHub Release với assets đã kiểm duyệt.
+### 4. Blockers & Release Authorization Status
+- **Technical Blockers (Local):** Không có (`7/7` inventories PASS, `0` failed tests, offline equivalence PASS, post-merge verification PASS).
+- **Ghi chú TLS Git trên host Windows:** Schannel (`git push` mặc định) gặp `SEC_E_UNTRUSTED_ROOT (0x80090325)`; sử dụng OpenSSL backend (`git -c http.sslBackend=openssl`) với full TLS verification.
+- **Authorization Status:** Toàn bộ bước review PR #1 (`merged`), post-merge verification (`PASS`), tạo docs-only release commit trên `main`, gắn annotated tag `v2.0.0` và phát hành stable GitHub Release `v2.0.0` đã được Technical Lead phê duyệt chính thức ngày `2026-12-03` (repository giữ nguyên chế độ `private`). Trạng thái publish cuối cùng được xác nhận từ GitHub API ngay sau bước upload/publish.
 
 ---
 
-**Final Acceptance Status:** **`READY_FOR_TECHNICAL_LEAD_MERGE_REVIEW`**
+**Final Acceptance Status:** **`ACCEPTED_AND_AUTHORIZED_FOR_V2_0_0_RELEASE`**

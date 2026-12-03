@@ -3,11 +3,11 @@
 All notable changes to this repository are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-> **Release Status Notice:** `v2.0.0` is **NOT** yet released. Entries under `[Unreleased] — v2.0.0 Release Candidate` summarize completed Extended Study blocks and X6 maintenance hardening pending Technical Lead PR review, merge-commit integration to `main`, post-merge verification, and explicit tag/release authorization.
+> **Release Summary:** Version `2.0.0` integrates the immutable Core Study (`v1.0.0-core` at `13870772a8331aa8de53a7eae66f5e69f9083d40`), Extended Study (`Block A`, `Block E4`, `Block E3`, `X5 Rev1`), and X6 regression hardening on `main` (`2be060a47626118ae6d983f6683bdc0c02a79529`) following Technical Lead PR #1 merge acceptance, post-merge verification, and `v2.0.0` release authorization.
 
 ---
 
-## [Unreleased] — v2.0.0 Release Candidate
+## [2.0.0] — 2026-12-03
 
 *Note: X6 fixes (`F1` split integrity validation and `F2` analyzer completeness/reporting) are forward-looking validation and reporting hardenings. Independent X6.1 historical impact assessment confirmed `0` triggering conditions in all archived Core and Extension splits and summaries; historical training runs, metrics, freeze manifests, and archive SHA-256 digests were **not** altered or re-executed.*
 
@@ -40,4 +40,4 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.0.0-core] — Core Study Frozen Checkpoint (`13870772a8331aa8de53a7eae66f5e69f9083d40`)
 
 - Immutable Core Study baseline (`configs/experiment.yaml`, `cfg_9a46b8673984`) covering `pol`, `MiniBooNE`, and `jannis` across E1 and E2 (`N0/N25/N50/N100`) for `xgboost`, `mlp`, `rf_filter`, and `random_selection` (`144` unique final predictor fits, `36` RF selector fits, `36` logical aliases, `180` logical rows; `30` clean tuning fits).
-- Tag `v1.0.0-core` and branch `main` remain untouched and preserved.
+- Tag `v1.0.0-core` and Core checkpoint commit `13870772a8331aa8de53a7eae66f5e69f9083d40` remain untouched and preserved as `main`'s first-parent baseline.
