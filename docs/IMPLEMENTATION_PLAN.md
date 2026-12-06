@@ -14,7 +14,7 @@
 
 ### 1.1. Tài liệu đã đọc và trạng thái workspace
 
-Kiểm tra chỉ đọc trên `d:\CS114_ML\ML_experiment` tại thời điểm lập kế hoạch:
+Kiểm tra chỉ đọc trên `<LOCAL_WORKSPACE>` tại thời điểm lập kế hoạch:
 
 | Đường dẫn | Trạng thái | Vai trò / ghi chú |
 |---|---|---|
@@ -294,7 +294,7 @@ python analyze_results.py --freeze-manifest results/manifests/freeze_manifest.js
 - **Dependencies:** Phê duyệt plan này + phê duyệt cài đặt packages vào `.venv` và `git init`.
 - **Ordered Tasks:**
   1. Khởi tạo Git repo (`git init`), tạo `.gitignore` (chặn `.venv/`, `__pycache__/`, `.pytest_cache/`, `data/cache/`, `results/`, `*.pkl`, secrets/tokens theo **A1**).
-  2. Tạo `.venv` từ `C:\Users\G15\AppData\Local\Programs\Python\Python312\python.exe`, cài đặt và ghi `requirements.txt` (pinned: `numpy`, `pandas`, `scikit-learn`, `scipy`, `xgboost`, `torch` CPU wheel trước, `pyyaml`, `matplotlib`, `seaborn`, `pytest`).
+  2. Tạo `.venv` từ `<PYTHON_312_PATH>`, cài đặt và ghi `requirements.txt` (pinned: `numpy`, `pandas`, `scikit-learn`, `scipy`, `xgboost`, `torch` CPU wheel trước, `pyyaml`, `matplotlib`, `seaborn`, `pytest`).
   3. Tạo `DECISIONS.md` ghi nhận đầy đủ các quyết định đã phê duyệt (`A1–A6`, `D1–D5`, `D7–D13`) và các mục `PENDING` (`D6`, `D14`, `FREEZE`).
   4. Tạo `configs/experiment.yaml` với cấu trúc theo `I3`, `candidate_id` rõ ràng (**A2**), đánh dấu `frozen: false`.
   5. Viết `src/config.py` (tối giản theo **A6**): load/validate YAML schema, deterministic seed derivation theo **A3** (`derive_noise_seeds`, `derive_model_seed`, `derive_selector_seed`), môi trường snapshot (`collect_environment_metadata`). Hoãn full `execution_key` & freeze validation sang M5.
@@ -433,7 +433,7 @@ python analyze_results.py --freeze-manifest results/manifests/freeze_manifest.js
 - **Ordered Tasks:**
   1. Viết `README.md`: cấu trúc repo, setup Python 3.12 `.venv`, toàn bộ lệnh (`--preflight`, `--pilot`, `--tune`, `--dry-run`, `--final --resume`, `analyze_results.py`), quy trình freeze/rerun/incident, cấu trúc artifacts, known limitations.
   2. Tạo `notebooks/kaggle_runner.ipynb` mỏng: clone/checkout `<FROZEN_COMMIT>` (hoặc attach dataset/source snapshot nếu private/offline), `pip install -r requirements.txt`, kiểm tra device, restore previous batch artifacts, gọi `run_experiment.py ... --final --resume`, đóng gói output `/kaggle/working`. Không hardcode token, không copy training logic.
-  3. Rà soát toàn bộ repo: không hardcode đường dẫn máy cá nhân (`C:\Users\...`, `D:\...`), không token/secret, kiểm tra `requirements.txt` khớp môi trường đã test.
+  3. Rà soát toàn bộ repo: không hardcode đường dẫn máy cá nhân (`<USER_HOME_PREFIX>`, `<LOCAL_DRIVE_PREFIX>`), không token/secret, kiểm tra `requirements.txt` khớp môi trường đã test.
 - **Files / Symbols dự kiến:** `README.md`, `notebooks/kaggle_runner.ipynb`, `requirements.txt`.
 - **Contracts / Invariants áp dụng:** `P6`, `P8`, `I1`, `I5`, `I6`.
 - **Acceptance Criteria:** `V7.1`, `V7.2` (nếu chưa chạy thật trên Kaggle ghi rõ `NOT RUN`), `V7.3` (sẵn sàng gate), `V7.4` (cấu trúc bàn giao).

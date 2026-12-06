@@ -36,7 +36,7 @@
 1. **Core config & manifest bất biến:**
    - `configs/experiment.yaml`: byte SHA-256 = `9d1ac8f5a3d8fad7d78cdcede13f3026f8dfc70804b05cabf2eb4935f989f0c8`, canonical `config_sha256` = `9a46b8673984b49863f7b6ebc4e46913d7e57ac212694700fd534de2f65df525` (`cfg_9a46b8673984`).
    - `results/manifests/freeze_manifest.json`: `946` bytes, SHA-256 = `808f90136f0131f28ccbb918f5c911e0ea766119d2b9420025d5ea888e72c2e3`.
-   - Core Handoff ZIP (`results/handoff/CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip`) và External Backup (`d:\CS114_ML\ML_experiment_core_backup\CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip`): cả hai tồn tại, `1,821,150` bytes, SHA-256 = `b80eda48f6c0b81b6432e80e33faa577e4daf11cf6a47916949f4200729f9924`.
+   - Core Handoff ZIP (`results/handoff/CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip`) và External Backup (`<EXTERNAL_BACKUP_DIR>\CS114_ML_Experiment_Handoff_Tier3_cfg_9a46b8673984.zip`): cả hai tồn tại, `1,821,150` bytes, SHA-256 = `b80eda48f6c0b81b6432e80e33faa577e4daf11cf6a47916949f4200729f9924`.
 2. **Cache OpenML cục bộ (`data/cache/`):**
    - Hiện chỉ có `44122` (`pol`), `44128` (`MiniBooNE`), `45021` (`jannis`).
    - `44130` (`eye_movements`) và `44123` (`house_16H`) **CHƯA được tải / CHƯA có trong cache**.

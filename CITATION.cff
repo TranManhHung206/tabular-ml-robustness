@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this software or study artifacts, please cite both this repository and the foundational NeurIPS 2022 paper by Grinsztajn, Oyallon, and Varoquaux."
+title: "Improving Neural Network Robustness to Irrelevant Features in Tabular Data through Feature Selection"
+type: software
+version: "2.0.0"
+date-released: "2026-12-03"
+repository-code: "https://github.com/TranManhHung206/tabular-ml-robustness"
+url: "https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v2.0.0"
+license: MIT
+authors:
+  - family-names: "Tran"
+    given-names: "Manh Hung"
+    alias: "TranManhHung206"
+  - family-names: "Huynh"
+    given-names: "Quang Hung"
+    alias: "QuangHungHuynh53"
+  - family-names: "Trinh"
+    given-names: "Minh Huan"
+    alias: "huanminhIT"
+references:
+  - type: conference-paper
+    title: "Why do tree-based models still outperform deep learning on typical tabular data?"
+    authors:
+      - family-names: "Grinsztajn"
+        given-names: "Léo"
+      - family-names: "Oyallon"
+        given-names: "Edouard"
+      - family-names: "Varoquaux"
+        given-names: "Gaël"
+    year: 2022
+    collection-title: "Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track"

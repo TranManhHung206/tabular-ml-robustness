@@ -21,9 +21,11 @@ Danh sách checksum chuẩn nằm tại [`docs/release/SHA256SUMS.txt`](SHA256SU
 
 ---
 
-## 2. Clean Repository Checkout & Private Access Notes
+## 2. Clean Repository Checkout & Access Notes (`Public` & `Private`)
 
-- **Private Repository Access:** Khi repository đang ở chế độ private (`TranManhHung206/tabular-ml-robustness`), cần cấu hình xác thực Git (SSH key hoặc GitHub Personal Access Token có quyền đọc `repo`).
+- **Repository Access:**
+  - **Public repository:** Có thể `git clone` trực tiếp qua HTTPS và tải bộ **6 archive ZIP** cùng 3 tài liệu tại [GitHub Release v2.0.0](https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v2.0.0) mà không cần token xác thực.
+  - **Private repository (trước khi chuyển sang public):** Cần cấu hình xác thực Git (SSH key hoặc GitHub Personal Access Token có quyền đọc `repo`).
 - **Checkout Exact Release Tag (`v2.0.0`):**
   ```bash
   git clone https://github.com/TranManhHung206/tabular-ml-robustness.git

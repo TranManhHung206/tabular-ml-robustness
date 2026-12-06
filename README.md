@@ -22,6 +22,20 @@ The repository integrates the immutable Core Study (`v1.0.0-core` checkpoint at 
   - **5-Dataset Generalization (`Core + Block A`):** Improvement does **not** hold uniformly across all datasets. `eye_movements` is an important negative counterexample ($\Delta_{\text{RF}} = -3.47\text{ pp}$ at `N100`, $-4.35\text{ pp}$ at `N50`, $-3.06\text{ pp}$ in `E1`), showing that RF MDI pruning can harm neural performance depending on data structure even alongside `house_16H` gains ($+0.77\text{ pp}$ at `N100`). Across 5 datasets (`15` noisy cells), `rf_filter` beat `mlp` in **13/15** mean cells (**36/45** seeds) and beat `random_selection` in **12/15** mean cells (**35/45** seeds). Moreover, improving `mlp` rarely closed the gap to full-feature `xgboost`.
   - **Post-Hoc E3 & E4 Sensitivity:** Sample-size (`5k/10k*/full`) and feature-budget (`q25/q50*/q75`) effects are dataset-dependent; no optimal deployment budget is claimed from test metrics, and `E3` sample-size trends are confounded with total gradient optimizer updates (`epochs_run * steps_per_epoch`).
 
+### Research Questions & Post-Hoc Extensions
+
+Consistent with [`docs/EXPERIMENT_PROTOCOL.md`](docs/EXPERIMENT_PROTOCOL.md), `E1`/`E2` experiments address four core research questions:
+
+- **RQ1 (Noise Sensitivity Baseline):** How does neural (`mlp`) test accuracy degrade relative to `xgboost` as synthetic IID Gaussian noise features increase (`N0` → `N25` → `N50` → `N100`)?
+- **RQ2 (RF-Filter Effectiveness):** How does train-only Random Forest MDI feature selection (`rf_filter`) affect MLP performance on clean data (`E1`, `k = ceil(0.7 * d0)`) and reduce noise-induced accuracy degradation (`E2`, `k = d0`) compared with unpruned `mlp`?
+- **RQ3 (RF-Filter vs. Matched-`k` Random Selection):** Does supervised `rf_filter` ranking outperform a label-free matched-`k` `random_selection` control under identical data splits and noise pools?
+- **RQ4 (Selector Diagnostics & Computational Cost):** How effectively does RF-based feature selection retain original features and reject synthetic noise, and what additional computational cost does it introduce?
+
+In addition to `E1`/`E2` across five datasets, two **post-hoc sensitivity analyses** (designed after inspecting Core test results) examine boundary conditions on Core datasets:
+
+- **Block E3 (Sample-Size Sensitivity):** Evaluates `MiniBooNE` and `jannis` across nested training subsets (`5k` ⊂ `10k*` Core anchor ⊂ `full` training pool) under `N0` and `N100`.
+- **Block E4 (Feature-Budget Sensitivity):** Evaluates `pol`, `MiniBooNE`, and `jannis` under `N100` across retention ratios `q ∈ {0.25, 0.50*, 0.75}` (`k = ceil(q * (d0 + dn))`) sliced from saved Core RF rankings.
+
 ---
 
 ## 2. Repository Structure
@@ -58,8 +72,11 @@ ML_experiment/
 ├── analyze_results.py               # Core post-final validator, completeness gate (F2) & Figures 1-3
 ├── run_extension.py                 # Extension CLI entrypoint (preflight, tune, pilot, benchmark, freeze, final)
 ├── analyze_extension.py             # Block A/E3/E4 & offline `--block integrated` analyzer
+├── analyze_results.py               # Core post-final validator, completeness gate (F2) & Figures 1-3
 ├── CHANGELOG.md                     # Release history (Core v1.0.0-core + v2.0.0 Integrated + X6)
+├── CITATION.cff                     # Machine-readable citation metadata (CFF 1.2.0)
 ├── DECISIONS.md                     # Immutable Core decisions log (v1.0.0-core)
+├── LICENSE                          # MIT License (original team software & associated docs)
 └── requirements.txt                 # Pinned Python 3.12.9 CPU dependencies
 ```
 
@@ -140,3 +157,82 @@ Core CLI workflows (`--preflight`, `--pilot`, `--tune --resume`, `--generate-fre
 - **Post-hoc E3/E4 confounding:** Reusing Core holdouts and keeping fixed `max_epochs=100, batch_size=256` means E3 training-size trends vary total gradient updates simultaneously; no causal or optimal budget claims are warranted.
 - **Verification scope & operational controls (X6):** Archive/metadata audits confirm absence of triggering F1/F2 defects in stored artifacts but do not independently re-verify bit-exact historical training trajectories; Windows junction checks in tests rely on mocked helpers; batch authorization manifests act as operational audit controls rather than cryptographic signatures.
 - **Kaggle thin runner:** [notebooks/kaggle_runner.ipynb](notebooks/kaggle_runner.ipynb) is provided as a fallback only (**NOT RUN**; Local CPU `env_f058bef6e78e` is the sole executed environment).
+
+---
+
+## 7. Release Archives & Historical Documentation Note
+
+- **Integrated Release (`v2.0.0`):** [GitHub Release v2.0.0](https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v2.0.0) hosts the six approved experiment/handoff archives (`Core`, `Block A`, `Block E4`, `Block E3`, `X5 Rev1`, and `CS114_ML_Core_Pilot_Supplement_v1.1.zip`) alongside [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt), [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md), and [`docs/X6_FINAL_ACCEPTANCE_REPORT.md`](docs/X6_FINAL_ACCEPTANCE_REPORT.md).
+- **Immutable Core Baseline (`v1.0.0-core`):** [GitHub Release v1.0.0-core](https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v1.0.0-core) preserves the frozen Tier 3 Core Study checkpoint (`13870772a8331aa8de53a7eae66f5e69f9083d40`).
+- **Offline Restoration:** Follow [`docs/release/RESTORATION_GUIDE.md`](docs/release/RESTORATION_GUIDE.md) and [`docs/release/SHA256SUMS.txt`](docs/release/SHA256SUMS.txt) to verify SHA-256 digests, safely extract only the `results/` subtree, and reproduce all `6/6` Core and `21/21` Integrated summary tables offline.
+- **Historical Archive Clarification (`X5-C1` & `X5 Rev1`):** The six release archives are preserved strictly as immutable historical snapshots. Certain block-level historical reports inside those archives contain wording later corrected in [`docs/EXTENSION_DECISIONS.md`](docs/EXTENSION_DECISIONS.md) (`X5-C1`) and `X5 Rev1` — specifically, `results/extended/e3/summary/E3_FINAL_REPORT.md` inside the E3 and X5 Rev1 archives misstates `patience=10`/`SGD`, whereas all `264/264` stored MLP-family runs actually used `torch.optim.Adam` and `patience=15`. Readers should consult the frozen YAML configurations (`configs/*.yaml`), raw `.meta.json` run records, and the consolidated `X5 Rev1` documentation for authoritative experimental settings.
+
+---
+
+## 8. Dataset Sources & Upstream Benchmark Attribution
+
+This repository provides an **independent implementation** built directly on `scikit-learn`, `xgboost`, and `PyTorch` (`0` source files copied from the upstream benchmark repository). Raw OpenML datasets are **not** bundled in Git or release archives; live execution fetches them via `sklearn.datasets.fetch_openml` under each dataset's upstream terms:
+
+- **Upstream Benchmark Reference:** Grinsztajn, Oyallon & Varoquaux (NeurIPS 2022), [`LeoGrin/tabular-benchmark`](https://github.com/LeoGrin/tabular-benchmark) (note: the upstream GitHub repository does not declare a `LICENSE` file; benchmark datasets are also distributed via OpenML and Hugging Face `inria-soda/tabular-benchmark`).
+- **OpenML Dataset Attribution & License Metadata:**
+  - **`MiniBooNE` (OpenML `44128` v6):** UCI MiniBooNE particle physics dataset (Roe et al., *Nucl. Instrum. Meth. A543*, 2005); transformed by Leo Grin. OpenML license metadata: **`CC0`**.
+  - **`pol` (OpenML `44122` v10):** Binarized tabular classification dataset transformed by Leo Grin. OpenML license metadata uses legacy tag **`Public`** (full upstream license text `NOT_VERIFIED`).
+  - **`jannis` (OpenML `45021` v9):** ChaLearn AutoML Challenge dataset (originally OpenML `41168`); transformed by Leo Grin. OpenML license metadata uses legacy tag **`Public`** (full upstream license text `NOT_VERIFIED`).
+  - **`eye_movements` (OpenML `44130` v7):** Salojärvi et al. (*Inferring Relevance from Eye Movements: Feature Extraction*, Helsinki University of Technology Report A82 / NIPS 2005 Workshop); transformed by Leo Grin. OpenML license metadata uses legacy tag **`Public`** (full upstream license text `NOT_VERIFIED`).
+  - **`house_16H` (OpenML `44123` v10):** Binarized 1990 US Census dataset (DELVE / Luis Torgo collection); transformed by Leo Grin. OpenML license metadata uses legacy tag **`Public`** (full upstream license text `NOT_VERIFIED`).
+
+> *Note: Not all five datasets carry an explicit permissive SPDX license; only `MiniBooNE` specifies `CC0` in OpenML metadata, while the remaining four use OpenML's legacy `"Public"` metadata label without a verified upstream license document.*
+
+---
+
+## 9. Authors & Contributions
+
+1. **Manh Hung Tran** ([@TranManhHung206](https://github.com/TranManhHung206)) — **Technical Lead**  
+   Research design, literature review, experimental methodology, software implementation, experiment execution, data and artifact management, result analysis, reproducibility verification, research documentation, visualization, presentation preparation, project coordination, and repository and release management.
+2. **Quang Hung Huynh** ([@QuangHungHuynh53](https://github.com/QuangHungHuynh53)) — **Research & Content Contributor**  
+   Literature review, research content development, code review, reproducibility verification, writing and editing, presentation design, and presentation preparation.
+3. **Minh Huan Trinh** ([@huanminhIT](https://github.com/huanminhIT)) — **Research & Content Contributor**  
+   Literature review, research content development, writing and editing, presentation design, and presentation preparation.
+
+---
+
+## 10. AI Usage Disclosure
+
+AI coding-agent assistance was used alongside human research and engineering direction to propose research and design options, implement and debug code, develop regression tests, automate experiment workflows, draft documentation, and assist with literature and result-analysis organization where supported by stored evidence. The project team retains authority over all research decisions, protocol freezes, approvals, result interpretations, and scientific conclusions. Executed quantitative metrics come strictly from archived local CPU runs (`env_f058bef6e78e`), distinct from AI-assisted interpretive text; not every individual decision, edit, or line of code is claimed to have undergone separate manual review. Safeguards include agent role rules, human approval gates, frozen YAML configurations, `84` passing regression tests, SHA-256 inventories, and offline restoration audits. This study does **not** evaluate AI coding-agent effectiveness. See [`docs/AI_USAGE_DISCLOSURE.md`](docs/AI_USAGE_DISCLOSURE.md) for full details.
+
+---
+
+## 11. License & Scope
+
+- **Original Software & Associated Documentation:** Licensed under the **MIT License** (see [`LICENSE`](LICENSE), `Copyright (c) 2026 Manh Hung Tran, Quang Hung Huynh, Minh Huan Trinh`). This license applies to original software and associated documentation owned and authorized for licensing by the authors, including the corresponding original software at the frozen **`v2.0.0`** checkpoint (the existing `v2.0.0` Git tag remains unchanged).
+- **Exclusions:** The MIT License does **not** apply to third-party OpenML datasets, third-party Python dependencies in [`requirements.txt`](requirements.txt), upstream `LeoGrin/tabular-benchmark` materials, third-party figures, or any content outside the team's licensing authority. Blanket MIT or CC BY coverage is **not** applied automatically to historical research artifacts in release archives where separate usage rights have not been established.
+
+---
+
+## 12. How to Cite
+
+### Citing This Study
+See [`CITATION.cff`](CITATION.cff) or cite the frozen [`v2.0.0`](https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v2.0.0) release:
+
+```bibtex
+@misc{tran2026tabularrobustness,
+  title        = {Improving Neural Network Robustness to Irrelevant Features in Tabular Data through Feature Selection},
+  author       = {Tran, Manh Hung and Huynh, Quang Hung and Trinh, Minh Huan},
+  year         = {2026},
+  version      = {2.0.0},
+  howpublished = {\url{https://github.com/TranManhHung206/tabular-ml-robustness/releases/tag/v2.0.0}},
+  note         = {Frozen release v2.0.0 (2026-12-03)}
+}
+```
+
+### Citing the Original Benchmark Paper
+```bibtex
+@inproceedings{grinsztajn2022tree,
+  title     = {Why do tree-based models still outperform deep learning on typical tabular data?},
+  author    = {Grinsztajn, L{\'e}o and Oyallon, Edouard and Varoquaux, Ga{\"e}l},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track},
+  volume    = {35},
+  pages     = {507--520},
+  year      = {2022}
+}
+```
